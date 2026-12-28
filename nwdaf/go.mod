@@ -1,4 +1,4 @@
-module github.com/purvajitpatil/ue-trust/nwdaf
+module github.com/purvajitpatil/UE-Trust/nwdaf
 
 go 1.26.0
 

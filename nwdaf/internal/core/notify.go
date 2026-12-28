@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/purvajitpatil/ue-trust/nwdaf/internal/trust"
+	"github.com/purvajitpatil/UE-Trust/nwdaf/internal/trust"
 )
 
 // AMFNotification holds the parts of Namf_EventExposure's AmfEventNotification

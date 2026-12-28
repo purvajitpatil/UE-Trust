@@ -10,7 +10,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/purvajitpatil/ue-trust/nwdaf/internal/core"
+	"github.com/purvajitpatil/UE-Trust/nwdaf/internal/core"
 )
 
 type Config struct {

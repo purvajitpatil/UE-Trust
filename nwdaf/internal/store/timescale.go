@@ -7,7 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/purvajitpatil/ue-trust/nwdaf/internal/trust"
+	"github.com/purvajitpatil/UE-Trust/nwdaf/internal/trust"
 )
 
 // Timescale keeps the long-term history for SQL analysis.

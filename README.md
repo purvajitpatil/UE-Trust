@@ -66,7 +66,7 @@ The NWDAF recommends actions; it does not carry them out.
 Needs Python 3.12+, Go 1.26, CMake, a C++17 compiler, and Docker.
 
 ```sh
-git clone https://github.com/purvajitpatil/ue-trust.git && cd ue-trust
+git clone https://github.com/purvajitpatil/UE-Trust.git && cd UE-Trust
 make setup data train build infra
 UETRUST_CORE=off make run   # leave running; dashboard at http://localhost:8501
 make demo                   # in a second terminal: five attacks, ten normal UEs

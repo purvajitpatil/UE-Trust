@@ -11,7 +11,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
-	"github.com/purvajitpatil/ue-trust/nwdaf/internal/trust"
+	"github.com/purvajitpatil/UE-Trust/nwdaf/internal/trust"
 )
 
 // Mongo keeps every event and assessment for a limited time, plus the newest
