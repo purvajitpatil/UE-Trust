@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ const (
 // fakeScorer calls more than two failed authentications brute force and
 // records its input.
 type fakeScorer struct {
+	mu    sync.Mutex
 	calls []string
 	prev  *float64
 }
@@ -41,6 +43,8 @@ func (f *fakeScorer) Score(_ context.Context, supi string, end int64, events []t
 			fails++
 		}
 	}
+	f.mu.Lock() // UEs are scored in parallel
+	defer f.mu.Unlock()
 	f.calls, f.prev = append(f.calls, fmt.Sprint(end, names)), prev
 	if fails > 2 {
 		return &trust.Assessment{Verdict: "brute_force", Level: "malicious", Trust: 20, Confidence: 0.9}, nil

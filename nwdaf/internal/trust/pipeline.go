@@ -49,7 +49,7 @@ type Pipeline struct {
 	Scorer   Scorer
 	Sink     Sink // may be nil
 	Observer Observer
-	Now      func() time.Time
+	Now      func() time.Time // the clock, if not the real one
 
 	mu       sync.Mutex
 	lastSeen map[string]float64
@@ -71,10 +71,11 @@ func (p *Pipeline) Resume(ctx context.Context) error {
 }
 
 func (p *Pipeline) now() float64 {
-	if p.Now == nil {
-		p.Now = time.Now
+	now := time.Now
+	if p.Now != nil {
+		now = p.Now
 	}
-	return float64(p.Now().UnixNano()) / 1e9
+	return float64(now().UnixNano()) / 1e9
 }
 
 // Ingest stores events. Those outside the live period are dropped and counted.
