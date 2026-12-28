@@ -11,12 +11,12 @@ import (
 // Memory is a Store for tests.
 type Memory struct {
 	mu      sync.Mutex
-	windows map[string][]trust.Window
+	events  map[string][]trust.Event
 	history map[string][]trust.Assessment
 }
 
 func NewMemory() *Memory {
-	return &Memory{windows: map[string][]trust.Window{}, history: map[string][]trust.Assessment{}}
+	return &Memory{events: map[string][]trust.Event{}, history: map[string][]trust.Assessment{}}
 }
 
 func tail[T any](s []T, n int) []T {
@@ -28,10 +28,39 @@ func tail[T any](s []T, n int) []T {
 
 func (m *Memory) Ping(context.Context) error { return nil }
 
-func (m *Memory) Recent(_ context.Context, supi string, n int) ([]trust.Window, error) {
+func (m *Memory) SaveEvents(_ context.Context, events []trust.Event) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return tail(m.windows[supi], n), nil
+	for _, e := range events {
+		l := append(m.events[e.SUPI], e)
+		sort.SliceStable(l, func(i, j int) bool { return l[i].TS < l[j].TS })
+		m.events[e.SUPI] = l
+	}
+	return nil
+}
+
+func (m *Memory) Events(_ context.Context, supi string, from, to float64) ([]trust.Event, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []trust.Event{}
+	for _, e := range m.events[supi] {
+		if e.TS > from && e.TS <= to {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (m *Memory) LastSeen(_ context.Context, from float64) (map[string]float64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[string]float64{}
+	for supi, l := range m.events {
+		if ts := l[len(l)-1].TS; ts > from {
+			out[supi] = ts
+		}
+	}
+	return out, nil
 }
 
 func (m *Memory) History(_ context.Context, supi string, n int) ([]trust.Assessment, error) {
@@ -62,10 +91,9 @@ func (m *Memory) Fleet(context.Context) ([]trust.Assessment, error) {
 	return out, nil
 }
 
-func (m *Memory) Save(_ context.Context, w trust.Window, a trust.Assessment) error {
+func (m *Memory) Save(_ context.Context, a trust.Assessment) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.windows[w.SUPI] = append(m.windows[w.SUPI], w)
 	m.history[a.SUPI] = append(m.history[a.SUPI], a)
 	return nil
 }

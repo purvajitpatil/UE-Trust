@@ -11,19 +11,24 @@ import shap
 
 from . import features, trust
 from .schema import CLASSES, NORMAL
+from .topology import Topology
 
 # An anomaly without a known signature is weaker evidence than a classified
 # attack, so on its own it can push risk no higher than this.
 ANOMALY_RISK_CAP = 0.8
 UNKNOWN = "unknown_anomaly"
+# Per-window counts returned with each score, for the dashboard and database.
+SHOWN = ["reg_count_5s", "dereg_count_5s", "auth_count_5s", "auth_fail_count_5s",
+         "handover_count_5s", "cell_jumps_5s", "connectivity_changes_5s", "event_count_5s"]
 
 
 class Bundle:
-    def __init__(self, classifiers, primary, detectors, columns, meta):
+    def __init__(self, classifiers, primary, detectors, columns, meta, topology):
         self.classifiers = classifiers    # {"random_forest": ..., "xgboost": ...}
         self.primary = primary            # name of the one used for verdicts
         self.detectors = detectors        # {view: (forest, columns, lo, hi)}
         self.columns, self.meta = columns, meta
+        self.topology = topology          # distances must match the training ones
         self._explainer = None
 
     def __getstate__(self):
@@ -37,6 +42,11 @@ class Bundle:
         if not Path(path).exists():
             raise FileNotFoundError(f"{path} not found. Run: python -m uetrust.train")
         return joblib.load(path)
+
+    def select(self, name: str):
+        """Make another trained classifier decide the verdicts."""
+        self.classifiers[name]            # KeyError if there is no such model
+        self.primary, self._explainer = name, None
 
     # -- scoring ----------------------------------------------------------
     def proba(self, X: pd.DataFrame, name=None) -> np.ndarray:
@@ -70,9 +80,9 @@ class Bundle:
                  "value": float(X[self.columns].iloc[0, i]),
                  "contribution": float(contrib[i])} for i in order]
 
-    def score(self, windows: list[dict], prev_trust: float | None = None) -> dict:
-        """Score the newest of one UE's windows."""
-        X = features.latest(windows)
+    def score(self, events: list[dict], end: float, prev_trust: float | None = None) -> dict:
+        """Score one UE's window that ends at `end`."""
+        X = features.latest(events, end, self.topology)
         proba, anomaly = self.proba(X), self.anomaly(X)
         risk = float(self.risk(proba, anomaly)[0])
         verdict = str(self.verdict_names(proba, anomaly)[0])
@@ -90,5 +100,6 @@ class Bundle:
             "explained_class": CLASSES[attack],
             "reasons": self.explain(X, attack),
             "model": self.primary, "trained_on": self.meta["data_source"],
+            "counters": {k: float(X[k].iloc[0]) for k in SHOWN},
         }
         return out

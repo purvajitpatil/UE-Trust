@@ -5,7 +5,7 @@ setup:            ## Python environment
 	python3 -m venv .venv
 	.venv/bin/pip install -q -e '.[dashboard,dev]'
 
-data:             ## synthetic telemetry
+data:             ## synthetic events
 	$(PY) -m uetrust.synth
 
 train:            ## models and artifacts/metrics.json
@@ -25,7 +25,8 @@ infra:            ## MongoDB and Prometheus
 run:              ## scoring service, NWDAF and dashboard; Ctrl-C stops all three
 	./scripts/run.sh
 
-demo:             ## one normal UE and two attacked ones, sent to a running NWDAF
-	$(PY) scripts/sim_brute_force.py --supi imsi-208930000009001
-	$(PY) scripts/sim_spoofing.py --supi imsi-208930000009002 --seed 3
-	$(PY) scripts/sim_spoofing.py --supi imsi-208930000009003 --windows 0
+demo:             ## a minute of all five attacks at once, plus ten normal UEs
+	$(PY) scripts/simulate.py normal --normal 10 --supi imsi-208930000008001 & \
+	n=9001; for x in reg_flood brute_force impossible_travel ping_pong spoofing; do \
+	  $(PY) scripts/simulate.py $$x --supi imsi-20893000000$$n --seed $$n & n=$$((n + 10)); \
+	done; wait

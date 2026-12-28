@@ -16,15 +16,16 @@ from sklearn.metrics import average_precision_score, confusion_matrix, f1_score,
     precision_recall_fscore_support
 from xgboost import XGBClassifier
 
-from . import features, trust
+from . import events, features, trust
 from .model import Bundle
-from .schema import BRUTE_FORCE, CLASSES, NORMAL, SPOOFING, UNSEEN, WINDOW_S
+from .schema import CLASSES, NORMAL, UNSEEN, WINDOW_S
+from .topology import Topology
 
 
 def split_ues(df, seed):
     """60/20/20 by UE, stratified by the attack each UE suffers."""
     rng = np.random.default_rng(seed)
-    kind = df.groupby("supi")["label"].agg(lambda s: next((x for x in s if x != NORMAL), NORMAL))
+    kind = df.groupby("ue")["label"].agg(lambda s: next((x for x in s if x != NORMAL), NORMAL))
     split = {}
     for k in sorted(kind.unique()):
         ids = rng.permutation(kind.index[kind == k].to_numpy())
@@ -34,7 +35,7 @@ def split_ues(df, seed):
         a, b = round(len(ids) * 0.6), round(len(ids) * 0.8)
         for i, u in enumerate(ids):
             split[u] = "train" if i < a else "val" if i < b else "test"
-    return df["supi"].map(split)
+    return df["ue"].map(split)
 
 
 def weights(y):
@@ -45,11 +46,16 @@ def weights(y):
 
 
 def rule_baseline(X):
-    """What two hand-written thresholds achieve, as a yardstick."""
-    fails = X["auth_sync_failures_1m"] + X["auth_mac_failures_1m"] + X["auth_res_failures_1m"]
+    """What one hand-written threshold per attack achieves, as a yardstick."""
     out = np.zeros(len(X), int)
-    out[(X["implicit_deregs_1m"] >= 2).to_numpy()] = CLASSES.index(SPOOFING)
-    out[(fails >= 3).to_numpy()] = CLASSES.index(BRUTE_FORCE)
+    for name, hit in (                # later rules win
+            ("spoofing", X["cell_jumps_30s"] >= 4),
+            ("impossible_travel", (X["max_speed_30s"] > 50) & (X["handover_count_30s"] == 0)
+             & (X["unique_cells_30s"] >= 3)),
+            ("ping_pong", X["handover_count_30s"] >= 4),
+            ("reg_flood", X["accept_count_30s"] >= 4),
+            ("brute_force", X["auth_fail_count_30s"] >= 4)):
+        out[hit.to_numpy()] = CLASSES.index(name)
     return out
 
 
@@ -80,7 +86,7 @@ def report(y, pred, ues, seed=0, rounds=200):
 def replay_trust(df, risk):
     """The trust score each UE would have had, window by window."""
     out = np.empty(len(df))
-    for _, idx in df.groupby("supi", sort=False).indices.items():
+    for _, idx in df.groupby("ue", sort=False).indices.items():
         t = None
         for i in idx:
             t = trust.update(t, risk[i])
@@ -92,37 +98,38 @@ def episodes(df, scores):
     """Per-attack detection: did trust leave the trusted band, and how fast?"""
     res = {}
     for label in [c for c in df.label.unique() if c != NORMAL]:
-        delays, total, untrusted = [], 0, 0
-        for _, g in df[df.label == label].groupby("supi"):
+        delays, total, malicious = [], 0, 0
+        for _, g in df[df.label == label].groupby("ue"):
             s = scores[g.index.to_numpy()]
             total += 1
             hit = np.flatnonzero(s < trust.TRUSTED)
             if len(hit):
                 delays.append((hit[0] + 1) * WINDOW_S)
-            untrusted += bool((s < trust.UNTRUSTED).any())
+            malicious += bool((s < trust.MALICIOUS).any())
         res[label] = {"episodes": total, "flagged": len(delays),
-                      "reached_untrusted": int(untrusted),
+                      "reached_malicious": int(malicious),
                       "median_seconds_to_flag": float(np.median(delays)) if delays else None}
     benign = (df.label == NORMAL).to_numpy()
-    after = df.groupby("supi")["episode"].cummax().to_numpy() > 0
-    clean = benign & ~after           # not the cool-down that follows an attack
-    warm = df.groupby("supi").cumcount().to_numpy() >= 6
+    clean = benign & ~df["after_attack"].to_numpy(bool)   # not the cool-down after an attack
+    warm = df.groupby("ue").cumcount().to_numpy() >= 6
     res["benign"] = {
         "share_windows_below_trusted": float((scores[clean & warm] < trust.TRUSTED).mean()),
-        "share_windows_untrusted": float((scores[clean & warm] < trust.UNTRUSTED).mean()),
+        "share_windows_malicious": float((scores[clean & warm] < trust.MALICIOUS).mean()),
         "by_profile_below_trusted": {
-            p: float((scores[clean & warm & (df["profile"] == p).to_numpy()] < trust.TRUSTED).mean())
-            for p in sorted(df["profile"].dropna().unique())} if "profile" in df else {},
+            p: float((scores[m] < trust.TRUSTED).mean())
+            for p in sorted(df["profile"].dropna().unique())
+            for m in [clean & warm & (df["profile"] == p).to_numpy()] if m.any()} if "profile" in df else {},
     }
     return res
 
 
-def train(df: pd.DataFrame, seed=7, trees=200):
-    df = df.sort_values(["supi", "ts"]).reset_index(drop=True)
-    unknown = set(df.label.dropna().unique()) - set(CLASSES) - set(UNSEEN)
-    if df.label.isna().any() or unknown:
+def train(raw: pd.DataFrame, seed=7, trees=200):
+    """`raw` holds labelled events."""
+    unknown = set(raw["label"].dropna().unique()) - set(CLASSES) - set(UNSEEN)
+    if raw["label"].isna().any() or unknown:
         raise ValueError(f"every row needs a label from {CLASSES}; found {unknown or 'blanks'}")
-    X = features.compute(df)
+    topo = Topology.load()
+    df, X = features.windows(raw, topo)
     cols = list(X.columns)
     where = split_ues(df, seed).to_numpy()
     y = df.label.map({c: i for i, c in enumerate(CLASSES)}).fillna(-1).astype(int).to_numpy()
@@ -147,52 +154,66 @@ def train(df: pd.DataFrame, seed=7, trees=200):
             eval_set=[(X[va], y[va])], verbose=False)
     models = {"random_forest": rf, "xgboost": xgb}
 
-    # One forest per view. In a single forest the many signalling features
-    # drown out the few traffic ones, and a pure data flood goes unnoticed.
+    # One forest per kind of procedure. In a single forest, a change in a few
+    # features drowns among the many that stay ordinary.
     benign, benign_val = X[tr & (y == 0)], X[va & (y == 0)]
-    traffic = [c for c in cols if c.startswith(("ul_", "dl_"))]
+    views = {
+        "registration": ("reg_", "accept_", "dereg_", "duplicate_", "pdu_"),
+        "authentication": ("auth_",),
+        "connectivity": ("connectivity_",),
+        "mobility": ("handover_", "location_", "cell_", "unique_", "tac_", "max_", "min_change_"),
+        "timing": ("event_count_", "mean_event_", "std_event_"),
+    }
     detectors = {}
-    for view, vc in (("signalling", [c for c in cols if c not in traffic]), ("traffic", traffic)):
+    for view, prefixes in views.items():
+        vc = [c for c in cols if c.startswith(prefixes)]
         iso = IsolationForest(n_estimators=100, max_samples=4096, random_state=seed, n_jobs=-1)
         iso.fit(benign[vc])
         iso.n_jobs = 1
         raw = -iso.score_samples(benign_val[vc])
         detectors[view] = (iso, vc, float(np.quantile(raw, 0.995)), float(raw.max()))
 
-    val_f1 = {k: report(y[va], m.predict_proba(X[va]).argmax(1), df.supi[va], rounds=2)["macro_f1"]
+    val_f1 = {k: report(y[va], m.predict_proba(X[va]).argmax(1), df.ue[va], rounds=2)["macro_f1"]
               for k, m in models.items()}
     primary = max(val_f1, key=val_f1.get)
     source = "+".join(sorted(df["source"].unique())) if "source" in df else "unspecified"
     meta = {"data_source": source, "trained_at": datetime.now(timezone.utc).isoformat(),
             "seed": seed, "window_s": WINDOW_S}
-    b = Bundle(models, primary, detectors, cols, meta)
+    b = Bundle(models, primary, detectors, cols, meta, topo)
 
     # ---- the test split and the unseen attacks are first touched here ----
     Xt, yt, dt = X[te], y[te], df[te].reset_index(drop=True)
     results = {}
     for k in models:
         pr = b.proba(Xt, k)
-        results[k] = report(yt, pr.argmax(1), dt.supi)
+        results[k] = report(yt, pr.argmax(1), dt.ue)
         results[k]["pr_auc"] = {c: float(average_precision_score(yt == i, pr[:, i]))
                                 for i, c in enumerate(CLASSES)}
-    results["threshold_rules"] = report(yt, rule_baseline(Xt), dt.supi)
+    results["threshold_rules"] = report(yt, rule_baseline(Xt), dt.ue)
 
     proba, anomaly = b.proba(Xt), b.anomaly(Xt)
     pred = proba.argmax(1)
-    cooldown = dt.groupby("supi")["episode"].cummax().to_numpy() > 0
+    cooldown = dt["after_attack"].to_numpy(bool)
     false = (yt == 0) & (pred != 0)
     metrics = {
         "data_source": source,
         "warning": "SYNTHETIC DATA: these numbers describe the generator, not a 5G network."
                    if "synthetic" in source else None,
         "trained_at": meta["trained_at"], "seed": seed, "window_seconds": WINDOW_S,
-        "ues": {s: int(df.supi[where == s].nunique()) for s in ("train", "val", "test", "unseen")},
+        "ues": {s: int(df.ue[where == s].nunique()) for s in ("train", "val", "test", "unseen")},
         "windows": {s: int((where == s).sum()) for s in ("train", "val", "test", "unseen")},
         "classes": CLASSES, "primary_model": primary, "validation_macro_f1": val_f1,
         "test": results,
         "false_alarms_in_cooldown": float(cooldown[false].mean()) if false.any() else 0.0,
         "trust_test": episodes(dt, replay_trust(dt, b.risk(proba, anomaly))),
     }
+    if "view" in dt and dt["view"].nunique() > 1:
+        # The same test UEs, split by where their telemetry came from.
+        metrics["by_view"] = {
+            v: {"test": report(yt[m], pred[m], dt.ue[m]),
+                "trust": episodes(dt[m].reset_index(drop=True),
+                                  replay_trust(dt[m].reset_index(drop=True), b.risk(proba[m], anomaly[m])))}
+            for v in sorted(dt["view"].unique()) for m in [(dt["view"] == v).to_numpy()]}
     un = where == "unseen"
     if un.any():
         Xu, du = X[un], df[un].reset_index(drop=True)
@@ -220,13 +241,18 @@ def train(df: pd.DataFrame, seed=7, trees=200):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data", nargs="+", default=["data/synthetic.csv"],
-                   help="one or more labelled telemetry CSVs")
+                   help="labelled event CSVs: the testbed's telemetry files or this project's own")
     p.add_argument("--out", default="artifacts")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--trees", type=int, default=200)
     a = p.parse_args()
-    df = pd.concat([pd.read_csv(f) for f in a.data], ignore_index=True)
-    b, m = train(df, a.seed, a.trees)
+    parts = [events.read(f) for f in a.data]
+    for f, d in zip(a.data, parts):
+        if "label" not in d:
+            raise SystemExit(f"{f} has no labels")
+        for note in events.check(d, Topology.load()):
+            print(f"note, {f}: {note}")
+    b, m = train(pd.concat(parts, ignore_index=True), a.seed, a.trees)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     b.save(out / "bundle.joblib")
@@ -239,8 +265,14 @@ def main():
         lo, hi = r["macro_f1_ci95"]
         print(f"{k:16s} macro F1 {r['macro_f1']:.3f} (95% CI {lo:.3f}-{hi:.3f})  " + "  ".join(
             f"{c} P{v['precision']:.2f}/R{v['recall']:.2f}" for c, v in r["per_class"].items()))
-    print("trust, test UEs:", json.dumps(m["trust_test"], indent=1))
-    print("attacks never seen in training:", json.dumps(m.get("unseen_attacks"), indent=1))
+    rows = {**m["trust_test"], **m.get("unseen_attacks", {})}
+    benign = rows.pop("benign")
+    for k, r in rows.items():
+        print(f"{k:18s} {r['flagged']}/{r['episodes']} flagged, {r['reached_malicious']} reached "
+              f"malicious, median {r['median_seconds_to_flag']} s"
+              + (f" (never trained on; {r['flagged_without_isolation_forest']} without Isolation Forest)"
+                 if k in UNSEEN else ""))
+    print("normal windows below trusted:", json.dumps(benign))
 
 
 if __name__ == "__main__":

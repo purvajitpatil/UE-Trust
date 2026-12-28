@@ -1,255 +1,250 @@
-"""Synthetic UE telemetry.
+"""Synthetic control-plane events for UEs of a small free5GC + UERANSIM testbed.
 
-This is NOT testbed data. It exists so that the pipeline can be built and
-tested before real captures are available. Rates are assumptions, chosen so
-that benign and hostile behaviour overlap:
-
-* benign UEs with a wrongly provisioned SIM fail authentication for minutes,
-  which looks like a slow brute force;
-* benign UEs in poor coverage re-register while the AMF still holds their old
-  context, which looks like a cloned SIM.
-
-Some brute-force victims are switched off, so the core has never seen them
-attach or send traffic. Without these, a model learns that "no traffic" means a
-broken SIM and ignores an obvious attack on an offline subscriber.
-
-Attack signatures follow what free5GC and UERANSIM do in source: UERANSIM
-checks the sequence number before the MAC, so a wrong key shows up as a synch
-failure followed by a refused resynchronisation.
+Everything here is invented. Normal UEs follow what the project's slides show
+(a location report every few seconds from one cell) mixed with movement, idle
+periods, broken SIMs and poor coverage, so that normal is not trivially calm.
+Attack rates are drawn from wide ranges that reach down into normal behaviour.
 """
 
 from __future__ import annotations
 
+import argparse
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
-from .schema import BRUTE_FORCE, COUNTERS, NORMAL, SPOOFING, WINDOW_S
+from .schema import NORMAL, SUBSCRIPTION_EVENTS
+from .topology import Topology
 
-PROFILES = {
-    # share, mean uplink and downlink bytes/s, re-registrations per window,
-    # chance that a re-registration displaces a live context
-    "phone":           (0.34, 6e3, 6e4, 0.004, 0.10),
-    "video":           (0.16, 2e4, 6e5, 0.003, 0.10),
-    "iot":             (0.18, 1.5e2, 1e2, 0.006, 0.05),
-    "commuter":        (0.14, 5e3, 4e4, 0.060, 0.25),
-    "poor_coverage":   (0.12, 2e3, 1.5e4, 0.110, 0.45),
-    "misprovisioned":  (0.06, 4e3, 3e4, 0.004, 0.10),
-}
+PROFILES = {"stationary": .34, "walker": .20, "commuter": .14, "idle_iot": .12,
+            "poor_coverage": .12, "misprovisioned": .08}
+MIX = {NORMAL: .40, "reg_flood": .11, "brute_force": .11, "impossible_travel": .11,
+       "ping_pong": .11, "spoofing": .11, "imsi_catching": .05}
 
 
 class _UE:
-    """Accumulates counters for one SUPI, one row per window."""
+    """Appends events; `cell` is where the genuine device is."""
 
-    def __init__(self, rng: np.random.Generator, profile: str, n: int):
-        self.rng, self.profile, self.n = rng, profile, n
-        self.c = {k: np.zeros(n) for k in COUNTERS}
-        self.label = np.array([NORMAL] * n, dtype=object)
-        self.episode = np.zeros(n, dtype=int)
-        self.gnbs = [set() for _ in range(n)]
-        self.home = 0
+    def __init__(self, rng, topo: Topology):
+        self.rng, self.topo = rng, topo
+        self.cell = int(rng.integers(len(topo.ids)))
+        self.rows: list[tuple] = []
 
-    def add(self, name, t, v=1):
-        self.c[name][t] += v
+    def add(self, t, event, cell=None, cause=""):
+        self.rows.append((t, event, self.topo.ids[self.cell if cell is None else cell], cause))
 
-    def register_ok(self, t, gnb, displaces=False):
-        self.add("reg_requests", t)
-        self.add("contexts_opened", t)
-        self.add("auth_requests", t)
-        self.gnbs[t].add(gnb)
-        if displaces:
-            self.add("implicit_deregs", t)
-        if self.rng.random() < 0.03:  # stale SQN: one resync, which succeeds
-            self.add("auth_sync_failures", t)
-            self.add("auth_requests", t)
-        self.add("reg_accepts", t)
-        self.add("pdu_requests", t)
+    def register(self, t, cell=None, ok=True, pdu=True):
+        r = self.rng
+        self.add(t, "REG_REQ", cell)
+        self.add(t + r.uniform(.01, .06), "AUTH_INIT", cell)
+        if not ok:
+            self.add(t + r.uniform(.07, .15), "AUTH_FAIL", cell,
+                     r.choice(["MAC_FAILURE", "SYNCH_FAILURE"]))
+            return
+        self.add(t + r.uniform(.07, .12), "AUTH_SUCC", cell)
+        self.add(t + r.uniform(.13, .25), "REG_ACCEPT", cell)
+        self.add(t + r.uniform(.25, .3), "LOC_UPDATE", cell)
+        if pdu:
+            self.add(t + r.uniform(.3, .5), "PDU_EST", cell)
+            self.add(t + r.uniform(.5, .55), "CM_CONNECTED", cell)
 
-    def register_bad_key(self, t, gnb, p_sync, displaces=False):
-        """One attempt with the wrong key."""
-        self.add("reg_requests", t)
-        self.add("contexts_opened", t)
-        self.add("auth_requests", t)
-        self.gnbs[t].add(gnb)
-        if displaces:
-            self.add("implicit_deregs", t)
-        if self.rng.random() < p_sync:
-            self.add("auth_sync_failures", t)
-            self.add("auth_resync_rejects", t)
+    def handover(self, t, to):
+        self.add(t, "HO_INIT", to)
+        done = t + self.rng.uniform(.05, 1.6)
+        self.add(done, "HO_COMP", to)
+        self.add(done + .05, "LOC_UPDATE", to)
+        self.cell = to
+
+    def other(self, cell=None, far=False):
+        cell = self.cell if cell is None else cell
+        d = self.topo.distance[cell]
+        choices = np.flatnonzero(d >= d.max() - 1) if far else np.flatnonzero(d > 0)
+        return int(self.rng.choice(choices))
+
+
+def _normal(u: _UE, profile, t0, t1):
+    r = u.rng
+    if profile == "misprovisioned":
+        t = t0 + r.uniform(0, 20)
+        while t < t1:
+            # Five tries about 10 to 16 s apart, then a long back-off (TS 24.501).
+            for _ in range(5):
+                if t < t1:
+                    u.register(t, ok=False)
+                t += r.uniform(10, 16)
+            t += r.uniform(60, 720)
+        return
+    t = t0 + r.uniform(0, 60)
+    u.register(t)
+    period = r.uniform(2, 12)
+    if profile == "idle_iot" or r.random() < .25:
+        period = r.uniform(60, 600)       # reports only when something happens
+    move = {"walker": r.uniform(90, 700), "commuter": r.uniform(12, 90)}.get(profile, 1e9)
+    next_move, next_report = t + r.exponential(move) + 6, t + period
+    trouble = {"poor_coverage": r.uniform(60, 400), "idle_iot": 1e9}.get(profile, r.uniform(1500, 9000))
+    next_trouble, next_idle = t + r.exponential(trouble), t + r.uniform(30, 300)
+    idle_every = r.uniform(40, 300) if profile == "idle_iot" else r.uniform(200, 2000)
+    with_ho = r.random() < .7
+    while True:
+        t = min(next_move, next_report, next_trouble, next_idle)
+        if t >= t1:
+            return
+        if t == next_report:
+            u.add(t, "LOC_UPDATE")
+            next_report = t + period * r.uniform(.9, 1.1)
+        elif t == next_move:
+            to = u.other()
+            if with_ho:
+                u.handover(t, to)
+            else:                         # mobility registration after moving
+                u.cell = to
+                u.add(t, "REG_REQ")
+                u.add(t + r.uniform(.05, .2), "REG_ACCEPT")
+                u.add(t + .25, "LOC_UPDATE")
+            next_move = t + max(6, r.exponential(move))
+        elif t == next_idle:
+            u.add(t, "CM_IDLE")
+            u.add(t + r.uniform(2, 30), "CM_CONNECTED")
+            next_idle = t + max(30, r.exponential(idle_every))
         else:
-            self.add("auth_mac_failures", t)
-            self.add("auth_rejects", t)
+            kind = r.random()
+            if kind < .45:                # drops off and registers again
+                for _ in range(int(r.integers(1, 5))):
+                    if r.random() < .5:
+                        u.add(t, "DEREG_REQ")
+                    t += r.uniform(1, 12)
+                    u.register(t)
+                    t += r.uniform(1, 8)
+            elif kind < .75:              # between two cells for a moment
+                home, there = u.cell, u.other()
+                for i in range(int(r.integers(2, 6))):
+                    u.handover(t, there if i % 2 == 0 else home)
+                    t += r.uniform(2, 12)
+            else:                         # a sequence number out of step
+                u.register(t, ok=False)
+                u.register(t + r.uniform(.3, 1.5))
+            next_trouble = t + r.exponential(trouble)
 
 
-def _benign(ue: _UE):
-    rng, n = ue.rng, ue.n
-    _, ul, dl, rereg, p_displace = PROFILES[ue.profile]
-    ul *= rng.lognormal(0, 0.6)
-    dl *= rng.lognormal(0, 0.6)
-    ue.home = int(rng.integers(0, 8))
-    start = int(rng.integers(0, max(2, n // 20)))
-    online = np.zeros(n, bool)
-    online[start:] = True
-
-    # A wrongly provisioned SIM fails for a while, then somebody fixes it.
-    if ue.profile == "misprovisioned":
-        fixed = min(n - 1, start + int(rng.integers(20, 120)))
-        rate = rng.uniform(0.08, 0.9)
-        p_sync = 0.95 if rng.random() < 0.6 else 0.1
-        for t in range(start, fixed):
-            for _ in range(rng.poisson(rate)):
-                ue.register_bad_key(t, ue.home, p_sync)
-        online[:fixed] = False
-        start = fixed
-    ue.register_ok(start, ue.home)
-
-    rereg *= rng.lognormal(0, 0.4)
-    for t in range(start + 1, n):
-        if rng.random() < rereg:
-            if ue.profile in ("commuter", "poor_coverage") and rng.random() < 0.6:
-                ue.home = (ue.home + int(rng.choice([-1, 1]))) % 8
-            burst = 1 + (rng.poisson(1.2) if ue.profile == "poor_coverage" else 0)
-            for _ in range(burst):
-                displaces = rng.random() < p_displace
-                if not displaces:
-                    ue.add("deregistrations", t, int(rng.random() < 0.5))
-                ue.register_ok(t, ue.home, displaces)
-
-    # On/off traffic with slow drift.
-    busy, level = True, 0.0
-    quiet = 0.0 if rng.random() < 0.5 else 0.04
-    for t in range(n):
-        if rng.random() < 0.08:
-            busy = not busy
-        level = 0.95 * level + rng.normal(0, 0.12)
-        if not online[t]:
-            continue
-        scale = np.exp(level) * (1.0 if busy else quiet) * rng.lognormal(0, 0.5)
-        ue.add("ul_bytes", t, ul * WINDOW_S * scale)
-        ue.add("dl_bytes", t, dl * WINDOW_S * scale)
-    return start
-
-
-def _mark(ue: _UE, t0, t1, label, episode):
-    ue.label[t0:t1] = label
-    ue.episode[t0:t1] = episode
-
-
-def _brute_force(ue: _UE, t0, t1):
-    """Repeated key guesses. The rate spans slow and careful to noisy."""
-    rate = float(np.clip(ue.rng.lognormal(0.2, 0.9), 0.15, 12))
-    p_sync = 0.95 if ue.rng.random() < 0.7 else 0.1
-    if ue.rng.random() < 0.4:            # the owner is switched off until later
-        for v in ue.c.values():
-            v[:t1] = 0
-        ue.gnbs[:t1] = [set() for _ in range(t1)]
-    gnb = ue.home if ue.rng.random() < 0.5 else 9
-    for t in range(t0, t1):
-        for _ in range(ue.rng.poisson(rate)):
-            ue.register_bad_key(t, gnb, p_sync, displaces=ue.rng.random() < 0.15)
+def _attack(u: _UE, kind, t0, t1):
+    r, t = u.rng, t0
+    if kind == "reg_flood":
+        gap = np.exp(r.uniform(np.log(.2), np.log(6)))
+        polite = r.random() < .6
+        while t < t1:
+            u.register(t, pdu=r.random() < .5)
+            t += gap * r.uniform(.6, 1.4) + .3
+            if polite:
+                u.add(t, "DEREG_REQ")
+                t += gap * r.uniform(.1, .5)
+    elif kind == "brute_force":
+        gap = np.exp(r.uniform(np.log(.4), np.log(8)))
+        while t < t1:
+            u.register(t, ok=False)
+            t += gap * r.uniform(.7, 1.3) + .15
+    elif kind == "impossible_travel":
+        while t < t1:
+            u.add(t, "LOC_UPDATE")
+            t += r.uniform(.2, 3.5)
+            u.cell = u.other(far=r.random() < .6)
+            if r.random() < .35:
+                u.add(t, "REG_REQ")
+            u.add(t + .05, "LOC_UPDATE")
+            for _ in range(int(r.integers(1, 5))):     # stays a moment
+                t += r.uniform(2, 7)
+                u.add(t, "LOC_UPDATE")
+    elif kind == "ping_pong":
+        home, there, i = u.cell, u.other(), 0
+        gap = r.uniform(1.5, 8)
+        while t < t1:
+            u.handover(t, there if i % 2 == 0 else home)
+            t += gap * r.uniform(.8, 1.2) + .2
+            i += 1
+    elif kind == "spoofing":                            # a clone active elsewhere
+        clone, gap = u.other(), np.exp(r.uniform(np.log(.8), np.log(10)))
+        u.register(t, clone)
+        while t < t1:
+            t += gap * r.uniform(.5, 1.5)
+            if r.random() < .2:
+                u.register(t, clone, ok=r.random() < .8)
+            else:
+                u.add(t, "LOC_UPDATE", clone)
+            u.add(t + r.uniform(.1, gap), "LOC_UPDATE")
+    elif kind == "imsi_catching":                       # churn without movement
+        gap = r.uniform(.8, 4)
+        while t < t1:
+            u.add(t, "CM_IDLE")
+            t += gap * r.uniform(.5, 1.5)
+            u.add(t, "CM_CONNECTED")
+            if r.random() < .3:
+                u.add(t + .05, "REG_REQ")
+            t += gap * r.uniform(.5, 1.5)
+    else:
+        raise ValueError(kind)
 
 
-def _spoofing(ue: _UE, t0, t1):
-    """Someone else uses this SUPI while its owner is attached."""
-    rng = ue.rng
-    rate = rng.uniform(0.12, 1.1)
-    gnb = 9 if rng.random() < 0.7 else ue.home
-    if rng.random() < 0.6:  # cloned SIM with a valid key: the two displace each other
-        extra = rng.lognormal(0.2, 0.8)
-        for t in range(t0, t1):
-            for _ in range(rng.poisson(rate)):
-                ue.register_ok(t, gnb, displaces=rng.random() < 0.8)
-                if rng.random() < 0.6:
-                    ue.register_ok(t, ue.home, displaces=rng.random() < 0.8)
-            for k in ("ul_bytes", "dl_bytes"):
-                ue.c[k][t] *= 1 + extra * rng.random()
-    else:  # claimed SUPI without the key: the owner is knocked off and returns
-        p_sync = 0.95 if rng.random() < 0.7 else 0.1
-        for t in range(t0, t1):
-            for _ in range(rng.poisson(rate)):
-                ue.register_bad_key(t, gnb, p_sync, displaces=rng.random() < 0.7)
-                if rng.random() < 0.7:
-                    ue.register_ok(t, ue.home, displaces=rng.random() < 0.3)
-
-
-def _signalling_storm(ue: _UE, t0, t1):
-    rate = ue.rng.uniform(1.5, 8)
-    for t in range(t0, t1):
-        for _ in range(ue.rng.poisson(rate)):
-            ue.add("deregistrations", t)
-            ue.register_ok(t, ue.home)
-
-
-def _data_flood(ue: _UE, t0, t1):
-    rate = ue.rng.uniform(2e6, 2e7)
-    for t in range(t0, t1):
-        ue.add("ul_bytes", t, rate * WINDOW_S * ue.rng.lognormal(0, 0.2))
-
-
-ATTACKS = {
-    BRUTE_FORCE: _brute_force,
-    SPOOFING: _spoofing,
-    "signalling_storm": _signalling_storm,
-    "data_flood": _data_flood,
-}
-
-
-def simulate_ue(seed, supi, profile, n, attack=None, start_ts=0, onset=None, length=None):
-    """Return one UE's telemetry as a DataFrame."""
-    ue = _UE(np.random.default_rng(seed), profile, n)
-    ready = _benign(ue)
-    if attack:
-        first = min(max(ready + 5, 30), n - 7)
-        t0 = onset if onset is not None else int(ue.rng.integers(first, n - 6))
-        t1 = min(n, t0 + (length or int(ue.rng.integers(6, 60))))
-        ATTACKS[attack](ue, t0, t1)
-        _mark(ue, t0, t1, attack, 1)
-
-    c = ue.c
-    c["gnb_count"] = np.array([len(g) for g in ue.gnbs], float)
-    for d in ("ul", "dl"):
-        size = ue.rng.normal(700, 120, n).clip(80, 1400)
-        c[f"{d}_packets"] = np.ceil(c[f"{d}_bytes"] / size)
-    df = pd.DataFrame({k: np.rint(v).astype("int64") for k, v in c.items()})
-    df.insert(0, "supi", supi)
-    df.insert(0, "ts", start_ts + np.arange(1, n + 1) * WINDOW_S)
-    df["source"], df["label"] = "synthetic", ue.label
-    df["profile"], df["episode"] = profile, ue.episode
-    return df
-
-
-def generate(n_ues=600, windows=360, seed=7, start_ts=1_767_225_600,
-             mix=((BRUTE_FORCE, 0.2), (SPOOFING, 0.2),
-                  ("signalling_storm", 0.05), ("data_flood", 0.05))):
-    """A fleet. `mix` is the share of UEs that suffer each attack."""
+def simulate_ue(seed, supi, profile, seconds, attack=None, start=0.0, onset=0.0, length=0.0,
+                view="full", topo=None) -> pd.DataFrame:
+    """One UE's events. The attack runs from `onset` for `length` seconds."""
     rng = np.random.default_rng(seed)
-    names = list(PROFILES)
-    share = np.array([PROFILES[p][0] for p in names])
-    attacks = [None] * n_ues
-    order, i = rng.permutation(n_ues), 0
-    for name, frac in mix:
-        for j in order[i:i + round(n_ues * frac)]:
-            attacks[j] = name
-        i += round(n_ues * frac)
-    frames = []
-    for i in range(n_ues):
-        # 208/93 is free5GC's sample PLMN, not a real operator in this context.
-        frames.append(simulate_ue(
-            seed * 100_003 + i, f"imsi-20893{i + 1:010d}",
-            names[rng.choice(len(names), p=share / share.sum())],
-            windows, attacks[i], start_ts))
-    return pd.concat(frames, ignore_index=True)
+    u = _UE(rng, topo or Topology.load())
+    if attack == "brute_force" and rng.random() < .4:
+        pass                          # the real owner's phone is off
+    else:
+        _normal(u, profile, start, start + seconds)
+    background = len(u.rows)
+    if attack:
+        # The attack starts wherever the owner is at that moment.
+        before = [x for x in u.rows if x[0] <= start + onset]
+        if before:
+            u.cell = u.topo.index[max(before)[2]]
+        _attack(u, attack, start + onset, start + onset + length)
+    df = pd.DataFrame(u.rows, columns=["ts", "event", "cell", "cause"])
+    df["label"] = [NORMAL] * background + [attack] * (len(u.rows) - background)
+    if attack in ("impossible_travel", "ping_pong", "reg_flood", "imsi_catching"):
+        # One device does all of this, so its ordinary events pause meanwhile.
+        busy = df["ts"].between(start + onset, start + onset + length)
+        df = df[~(busy & (df["label"] == NORMAL))]
+    if view == "subscription":
+        df = df[df["event"].isin(SUBSCRIPTION_EVENTS)]
+    df = df[df["ts"] < start + seconds].sort_values("ts", kind="stable").reset_index(drop=True)
+    df.insert(1, "supi", supi)
+    return df.assign(profile=profile, view=view, source="synthetic")
 
 
-if __name__ == "__main__":
-    import argparse
+def generate(n_ues=500, minutes=30, seed=7, mix=None) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    topo, mix = Topology.load(), mix or MIX
+    seconds = minutes * 60
+    kinds = [k for k, share in mix.items() for _ in range(round(share * n_ues))]
+    parts = []
+    for i, kind in enumerate(kinds):
+        profile = str(rng.choice(list(PROFILES), p=list(PROFILES.values())))
+        attack = None if kind == NORMAL else kind
+        # A third of the UEs are seen only through AMF and SMF subscriptions.
+        # Failed authentications never appear there, so brute force cannot.
+        view = "full" if kind == "brute_force" or rng.random() < .65 else "subscription"
+        length = float(rng.uniform(40, 300))
+        onset = float(rng.uniform(120, seconds - length - 60))
+        parts.append(simulate_ue(int(rng.integers(2**32)), f"imsi-20893{i + 1:010d}", profile, seconds,
+                                 attack, 1_767_225_600.0, onset, length, view, topo))
+    return pd.concat([p for p in parts if len(p)], ignore_index=True)
 
-    p = argparse.ArgumentParser(description="Generate synthetic UE telemetry")
-    p.add_argument("--ues", type=int, default=600)
-    p.add_argument("--windows", type=int, default=360)
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--ues", type=int, default=500)
+    p.add_argument("--minutes", type=int, default=30)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--out", default="data/synthetic.csv")
     a = p.parse_args()
-    df = generate(a.ues, a.windows, a.seed)
+    df = generate(a.ues, a.minutes, a.seed)
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(a.out, index=False)
-    print(f"{len(df)} rows, {df.supi.nunique()} UEs -> {a.out} (synthetic)")
-    print(df.label.value_counts().to_string())
+    print(f"{len(df)} synthetic events from {df.supi.nunique()} UEs in {a.out}")
+    print(df[df.label != NORMAL].groupby("label").supi.nunique().to_string())
+
+
+if __name__ == "__main__":
+    main()

@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/shivsom/ue-trust/nwdaf/internal/core"
 )
 
 type Config struct {
@@ -15,9 +18,12 @@ type Config struct {
 		SBI struct {
 			BindingIPv4 string `yaml:"bindingIPv4"`
 			Port        int    `yaml:"port"`
+			// URI is where the core reaches this NWDAF, if not at the binding address.
+			URI string `yaml:"uri"`
 		} `yaml:"sbi"`
-		Token     string `yaml:"token"`
-		MLService string `yaml:"mlService"`
+		Core      core.Config `yaml:"core"`
+		Token     string      `yaml:"token"`
+		MLService string      `yaml:"mlService"`
 		MongoDB   struct {
 			URL            string `yaml:"url"`
 			Name           string `yaml:"name"`
@@ -50,6 +56,12 @@ func Load(path string) (*Config, error) {
 			*field = v
 		}
 	}
+	if os.Getenv("UETRUST_CORE") == "off" {
+		k.Core = core.Config{}
+	}
+	if k.SBI.URI == "" {
+		k.SBI.URI = "http://" + net.JoinHostPort(k.SBI.BindingIPv4, strconv.Itoa(k.SBI.Port))
+	}
 	return &c, c.validate()
 }
 
@@ -65,6 +77,8 @@ func (c *Config) validate() error {
 		return errors.New("mlService is required")
 	case k.MongoDB.URL == "" || k.MongoDB.Name == "":
 		return errors.New("mongodb.url and mongodb.name are required")
+	case k.Core.AMF != "" && len(k.Core.AMFEvents) == 0, k.Core.SMF != "" && len(k.Core.SMFEvents) == 0:
+		return errors.New("core.amfEvents and core.smfEvents must list the events to subscribe to")
 	case k.MongoDB.RetentionHours < 1:
 		return errors.New("mongodb.retentionHours must be at least 1")
 	case !ip.IsLoopback() && k.Token == "":

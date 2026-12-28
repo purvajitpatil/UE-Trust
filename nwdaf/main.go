@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 
 	"github.com/shivsom/ue-trust/nwdaf/internal/api"
 	"github.com/shivsom/ue-trust/nwdaf/internal/config"
+	"github.com/shivsom/ue-trust/nwdaf/internal/core"
 	"github.com/shivsom/ue-trust/nwdaf/internal/metrics"
 	"github.com/shivsom/ue-trust/nwdaf/internal/store"
 	"github.com/shivsom/ue-trust/nwdaf/internal/trust"
@@ -65,27 +67,50 @@ func run(path string) error {
 		p.Sink = ts
 	}
 
+	if err := p.Resume(ctx); err != nil {
+		return err
+	}
+
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Recovery())
 	if err := r.SetTrustedProxies(nil); err != nil {
 		return err
 	}
-	(&api.Server{Pipeline: p, Token: k.Token}).Register(r, reg)
+	server := &api.Server{Pipeline: p, Token: k.Token}
+	if k.Core.AMF != "" || k.Core.SMF != "" {
+		server.Core = core.New(k.Core, k.SBI.URI)
+	}
+	server.Register(r, reg)
 
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(k.SBI.BindingIPv4, strconv.Itoa(k.SBI.Port)),
 		Handler:           r,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	go func() {
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	slog.Info("nwdaf listening", "address", srv.Addr, "timescale", p.Sink != nil, "core", server.Core != nil)
+	var work sync.WaitGroup
+	work.Go(func() { p.Run(ctx) })
+	if server.Core != nil { // after the listener, so that no notification is missed
+		work.Go(func() { server.Core.Run(ctx) })
+	}
+	work.Go(func() {
 		<-ctx.Done()
 		grace, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		if server.Core != nil {
+			server.Core.Close(grace)
+		}
 		_ = srv.Shutdown(grace)
-	}()
-	slog.Info("nwdaf listening", "address", srv.Addr, "timescale", p.Sink != nil)
-	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+	})
+	err = srv.Serve(listener)
+	stop() // also ends the workers if the server failed
+	work.Wait()
+	if !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil

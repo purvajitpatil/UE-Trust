@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -14,18 +15,20 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/shivsom/ue-trust/nwdaf/internal/core"
 	"github.com/shivsom/ue-trust/nwdaf/internal/trust"
 )
 
 const (
-	maxBody    = 16 << 20
-	maxWindows = 5000
+	maxBody   = 4 << 20
+	maxEvents = 5000
 	// freshness is how long an assessment stands for a UE's current behaviour.
 	freshness = 5 * time.Minute
 )
 
 type Server struct {
 	Pipeline *trust.Pipeline
+	Core     *core.Core // nil when not connected to a 5G core
 	Token    string
 	Now      func() time.Time
 }
@@ -38,8 +41,14 @@ func (s *Server) Register(r gin.IRouter, reg prometheus.Gatherer) {
 	}
 	r.GET("/healthz", s.health)
 	r.GET("/metrics", gin.WrapH(promhttp.HandlerFor(reg, promhttp.HandlerOpts{})))
+	// Called by the core, which cannot send our token. Each notification must
+	// carry the correlation id of a live subscription instead.
+	r.POST("/nnwdaf-amfEvents", s.amfEvents)
+	r.POST("/nnwdaf-smfEvents", s.smfEvents)
 	g := r.Group("", s.auth)
-	g.POST("/telemetry/v1/windows", s.ingest)
+	g.POST("/telemetry/v1/events", s.ingest)
+	g.POST("/nwdaf/command", s.command)
+	g.GET("/status", s.status)
 	g.GET("/trust/v1/ues", s.fleet)
 	g.GET("/trust/v1/ues/:supi", s.ue)
 	g.GET("/nnwdaf-analyticsinfo/v1/analytics", s.analytics)
@@ -70,39 +79,120 @@ func (s *Server) health(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
-func (s *Server) ingest(c *gin.Context) {
+// decode reads a bounded JSON body, or answers with the problem.
+func decode(c *gin.Context, into any) bool {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBody)
-	var body struct {
-		Windows []map[string]any `json:"windows"`
-	}
-	if err := json.NewDecoder(c.Request.Body).Decode(&body); err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
-			problem(c, http.StatusRequestEntityTooLarge, "send fewer windows")
-			return
-		}
+	err := json.NewDecoder(c.Request.Body).Decode(into)
+	var tooBig *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooBig):
+		problem(c, http.StatusRequestEntityTooLarge, "send less at once")
+	case err != nil:
 		problem(c, http.StatusBadRequest, err.Error())
+	}
+	return err == nil
+}
+
+func (s *Server) ingest(c *gin.Context) {
+	var body struct {
+		Events []trust.Event `json:"events"`
+	}
+	if !decode(c, &body) {
 		return
 	}
-	if n := len(body.Windows); n == 0 || n > maxWindows {
-		problem(c, http.StatusBadRequest, "send between 1 and "+strconv.Itoa(maxWindows)+" windows")
+	if n := len(body.Events); n == 0 || n > maxEvents {
+		problem(c, http.StatusBadRequest, "send between 1 and "+strconv.Itoa(maxEvents)+" events")
 		return
 	}
-	windows := make([]trust.Window, len(body.Windows))
-	for i, raw := range body.Windows {
-		w, err := trust.ParseWindow(raw)
-		if err != nil {
-			problem(c, http.StatusBadRequest, "window "+strconv.Itoa(i)+": "+err.Error())
+	for i, e := range body.Events {
+		if err := e.Validate(); err != nil {
+			problem(c, http.StatusBadRequest, "event "+strconv.Itoa(i)+": "+err.Error())
 			return
 		}
-		windows[i] = w
 	}
-	scored, skipped, err := s.Pipeline.Ingest(c, windows)
+	accepted, stale, err := s.Pipeline.Ingest(c, body.Events)
+	switch {
+	case errors.Is(err, trust.ErrStale):
+		problem(c, http.StatusUnprocessableEntity, err.Error())
+	case err != nil:
+		internal(c, http.StatusInternalServerError, err)
+	default:
+		c.JSON(http.StatusOK, gin.H{"accepted": accepted, "stale": stale})
+	}
+}
+
+func (s *Server) amfEvents(c *gin.Context) {
+	var n core.AMFNotification
+	if decode(c, &n) {
+		s.notified(c, "amf", n.NotifyCorrelationID, n.Events(s.Now()))
+	}
+}
+
+func (s *Server) smfEvents(c *gin.Context) {
+	var n core.SMFNotification
+	if decode(c, &n) {
+		s.notified(c, "smf", n.NotifID, n.Events(s.Now()))
+	}
+}
+
+func (s *Server) notified(c *gin.Context, target, correlation string, events []trust.Event) {
+	if s.Core == nil || !s.Core.Known(target, correlation) {
+		problem(c, http.StatusNotFound, "no such subscription")
+		return
+	}
+	valid := events[:0]
+	for _, e := range events {
+		if err := e.Validate(); err != nil {
+			slog.Warn("unusable notification", "from", target, "error", err)
+			continue
+		}
+		valid = append(valid, e)
+	}
+	if len(valid) > 0 {
+		if _, _, err := s.Pipeline.Ingest(c, valid); err != nil {
+			internal(c, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	c.Status(http.StatusNoContent)
+}
+
+// command subscribes or unsubscribes on request, like the testbed's own NWDAF.
+func (s *Server) command(c *gin.Context) {
+	var body struct {
+		Action string `json:"action"`
+		Target string `json:"target"`
+	}
+	if !decode(c, &body) {
+		return
+	}
+	if s.Core == nil || !slices.Contains(s.Core.Targets(), body.Target) {
+		problem(c, http.StatusBadRequest, "target must be amf or smf, and set in nwdafcfg.yaml")
+		return
+	}
+	var err error
+	switch body.Action {
+	case "subscribe":
+		err = s.Core.Subscribe(c, body.Target)
+	case "unsubscribe":
+		err = s.Core.Unsubscribe(c, body.Target)
+	default:
+		problem(c, http.StatusBadRequest, "action must be subscribe or unsubscribe")
+		return
+	}
 	if err != nil {
 		internal(c, http.StatusBadGateway, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"scored": scored, "skipped": skipped})
+	c.JSON(http.StatusOK, s.Core.Status())
+}
+
+func (s *Server) status(c *gin.Context) {
+	out := gin.H{"nwdaf": true, "core": nil}
+	if s.Core != nil {
+		out["core"] = s.Core.Status()
+	}
+	c.JSON(http.StatusOK, out)
 }
 
 func (s *Server) fleet(c *gin.Context) {
@@ -130,21 +220,25 @@ func (s *Server) ue(c *gin.Context) {
 		problem(c, http.StatusNotFound, "no telemetry for this UE")
 		return
 	}
-	windows, err := s.Pipeline.Store.Recent(c, supi, limit)
+	now := float64(s.Now().UnixNano()) / 1e9
+	events, err := s.Pipeline.Store.Events(c, supi, now-trust.LookBackSeconds, now)
 	if err != nil {
 		internal(c, http.StatusInternalServerError, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"supi": supi, "history": history, "windows": windows})
+	c.JSON(http.StatusOK, gin.H{"supi": supi, "history": history, "events": events})
 }
 
 // The nearest TS 29.520 ExceptionId for each verdict. The enumeration has no
 // value for identity theft or failed authentication; it is extensible, so an
 // unclassified anomaly gets a value of our own.
 var exceptionID = map[string]string{
-	"brute_force":     "TOO_FREQUENT_SERVICE_ACCESS",
-	"spoofing":        "UNEXPECTED_UE_LOCATION",
-	"unknown_anomaly": "UNCLASSIFIED_ANOMALY",
+	"reg_flood":         "TOO_FREQUENT_SERVICE_ACCESS",
+	"brute_force":       "TOO_FREQUENT_SERVICE_ACCESS",
+	"impossible_travel": "UNEXPECTED_UE_LOCATION",
+	"spoofing":          "UNEXPECTED_UE_LOCATION",
+	"ping_pong":         "PING_PONG_ACROSS_CELLS",
+	"unknown_anomaly":   "UNCLASSIFIED_ANOMALY",
 }
 
 // analytics is the ABNORMAL_BEHAVIOUR part of Nnwdaf_AnalyticsInfo.

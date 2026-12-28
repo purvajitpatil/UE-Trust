@@ -1,10 +1,10 @@
 groups:
   - name: ue-trust
     rules:
-      - alert: UntrustedUE
-        expr: uetrust_ues{level="untrusted"} > 0
+      - alert: MaliciousUE
+        expr: uetrust_ues{level="malicious"} > 0
         annotations:
-          summary: "{{ $value }} UE(s) are untrusted. See the dashboard."
+          summary: "{{ $value }} UE(s) are rated malicious. See the dashboard."
       - alert: TrustPipelineDown
         expr: up{job=~"nwdaf|scoring"} == 0
         for: 1m

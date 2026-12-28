@@ -14,15 +14,17 @@ import (
 )
 
 type Metrics struct {
-	assessed, changes *prometheus.CounterVec
-	sinkErrors        prometheus.Counter
-	trust             prometheus.Histogram
-	ues               *prometheus.GaugeVec
-	mu                sync.Mutex
+	events, assessed, changes *prometheus.CounterVec
+	sinkErrors                prometheus.Counter
+	trust                     prometheus.Histogram
+	ues                       *prometheus.GaugeVec
+	mu                        sync.Mutex
 }
 
 func New(reg prometheus.Registerer) *Metrics {
 	m := &Metrics{
+		events: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "uetrust_events_total", Help: "Control-plane events received"}, []string{"event", "source"}),
 		assessed: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "uetrust_windows_assessed_total", Help: "Windows assessed"}, []string{"verdict", "source"}),
 		changes: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -34,8 +36,8 @@ func New(reg prometheus.Registerer) *Metrics {
 		ues: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "uetrust_ues", Help: "UEs at each trust level"}, []string{"level"}),
 	}
-	reg.MustRegister(m.assessed, m.changes, m.sinkErrors, m.trust, m.ues)
-	for _, l := range []string{"trusted", "suspicious", "untrusted"} {
+	reg.MustRegister(m.events, m.assessed, m.changes, m.sinkErrors, m.trust, m.ues)
+	for _, l := range []string{"trusted", "uncertain", "malicious"} {
 		m.ues.WithLabelValues(l).Set(0)
 		m.changes.WithLabelValues(l)
 	}
@@ -48,6 +50,8 @@ func (m *Metrics) Seed(fleet []trust.Assessment) {
 		m.ues.WithLabelValues(a.Level).Inc()
 	}
 }
+
+func (m *Metrics) Received(e trust.Event) { m.events.WithLabelValues(e.Event, e.Source).Inc() }
 
 func (m *Metrics) Assessed(a trust.Assessment, previous string) {
 	m.assessed.WithLabelValues(a.Verdict, a.Source).Inc()

@@ -6,14 +6,15 @@ known about it yet.
 """
 
 INITIAL = 75.0
-FALL = 0.45     # share of the gap closed per window when risk rises
-RISE = 0.06     # and when it falls
-TRUSTED, UNTRUSTED = 70.0, 40.0
+FALL = 0.30     # share of the gap closed per window when risk rises
+RISE = 0.03     # and when it falls
+TRUSTED, MALICIOUS = 70.0, 40.0
 
+# Levels and responses from the project notes.
 ACTIONS = {
-    "trusted": "allow",
-    "suspicious": "re-authenticate and monitor",
-    "untrusted": "restrict and alert",
+    "trusted": "no re-authentication",
+    "uncertain": "re-authenticate",
+    "malicious": "deny",
 }
 
 
@@ -27,4 +28,4 @@ def update(previous: float | None, risk: float) -> float:
 def level(score: float) -> str:
     if score >= TRUSTED:
         return "trusted"
-    return "suspicious" if score >= UNTRUSTED else "untrusted"
+    return "uncertain" if score >= MALICIOUS else "malicious"

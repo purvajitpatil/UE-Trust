@@ -1,0 +1,9 @@
+{
+  "note": "Cells of the testbed. Cell ids, addresses and TACs are from the slides. Positions (metres) are read off the 3D topology picture, so correct them if they are off.",
+  "cells": {
+    "000000010": {"gnb": "gNB-1", "ip": "127.0.0.1", "tac": 1, "x": 5, "y": 5},
+    "000000020": {"gnb": "gNB-2", "ip": "127.0.0.2", "tac": 1, "x": 170, "y": 5},
+    "000000030": {"gnb": "gNB-3", "ip": "127.0.0.3", "tac": 4, "x": 5, "y": 170},
+    "000000040": {"gnb": "gNB-4", "ip": "127.0.0.4", "tac": 3, "x": 170, "y": 170}
+  }
+}

@@ -1,7 +1,7 @@
-"""Shared by sim_spoofing.py and sim_brute_force.py.
+"""Shared by the scripts that simulate attacks.
 
 Two modes:
-  synthetic  sends generated telemetry to the NWDAF; needs no 5G testbed
+  synthetic  sends generated events to the NWDAF in real time; needs no testbed
   testbed    drives UERANSIM's nr-ue against your own free5GC core
 """
 
@@ -17,25 +17,31 @@ import tempfile
 import time
 from pathlib import Path
 
+import pandas as pd
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from uetrust import synth                       # noqa: E402
-from uetrust.collector import post              # noqa: E402
-from uetrust.schema import WINDOW_S             # noqa: E402
+from uetrust.collector import Output, post      # noqa: E402
+
+
+def synthetic_options(p):
+    p.add_argument("--nwdaf", default="http://127.0.0.1:8090")
+    p.add_argument("--supi", default="imsi-208930000009001", help="first UE under attack")
+    p.add_argument("--attackers", type=int, default=1, help="UEs under attack")
+    p.add_argument("--normal", type=int, default=0, help="further UEs that behave normally")
+    p.add_argument("--profile", choices=list(synth.PROFILES), default="stationary")
+    p.add_argument("--before", type=float, default=10, help="normal seconds before the attack")
+    p.add_argument("--seconds", type=float, default=60, help="length of the attack")
+    p.add_argument("--after", type=float, default=0, help="normal seconds after it")
+    p.add_argument("--csv", help="also append the events, with labels, to this file")
+    p.add_argument("--seed", type=int, default=1)
 
 
 def parser(doc):
     p = argparse.ArgumentParser(description=doc)
     p.add_argument("--mode", choices=["synthetic", "testbed"], default="synthetic")
-    g = p.add_argument_group("synthetic mode")
-    g.add_argument("--nwdaf", default="http://127.0.0.1:8090")
-    g.add_argument("--supi", default="imsi-208930000009001")
-    g.add_argument("--profile", choices=list(synth.PROFILES), default="phone")
-    g.add_argument("--before", type=int, default=40, help="normal windows before the attack")
-    g.add_argument("--windows", type=int, default=20, help="attack windows")
-    g.add_argument("--delay", type=float, default=0.0, help="seconds between windows")
-    g.add_argument("--seed", type=int, default=1)
+    synthetic_options(p.add_argument_group("synthetic mode"))
     t = p.add_argument_group("testbed mode")
     t.add_argument("--nr-ue", default=os.environ.get("NR_UE", "nr-ue"), help="path to UERANSIM's nr-ue")
     t.add_argument("--ue-config", help="YAML of the UE being attacked")
@@ -47,18 +53,35 @@ def parser(doc):
     return p
 
 
+PAST = 120      # seconds of ordinary history sent first, so features have context
+
+
 def run_synthetic(a, attack):
-    n = a.before + a.windows
-    # End now, so the dashboard shows it as recent.
-    start = (int(time.time()) // WINDOW_S - n) * WINDOW_S
-    df = synth.simulate_ue(a.seed, a.supi, a.profile, n, attack, start, a.before, a.windows)
-    for i, row in enumerate(df.to_dict("records")):
-        if i == a.before:
-            print(f"{attack} starts")
-        if not post(a.nwdaf, [row]):
-            sys.exit(1)
-        time.sleep(a.delay)
-    print(f"sent {n} synthetic windows for {a.supi}")
+    """Play generated events against the clock. `attack` may be None."""
+    now, seconds = time.time(), PAST + a.before + a.seconds + a.after
+    first = int(a.supi.removeprefix("imsi-"))
+    parts = []
+    for i in range(a.attackers + a.normal):
+        under = attack if i < a.attackers else None
+        profile = a.profile if under else list(synth.PROFILES)[i % 3]
+        parts.append(synth.simulate_ue([a.seed, i], f"imsi-{first + i}", profile, seconds, under,
+                                       now - PAST, PAST + a.before, a.seconds))
+    rows = pd.concat(parts).sort_values("ts", kind="stable").to_dict("records")
+    out, sent, told = Output(a.csv, None, None, labelled=True), 0, False
+    while sent < len(rows):
+        due = sent
+        while due < len(rows) and rows[due]["ts"] <= time.time():
+            due += 1
+        if due > sent:
+            if not post(a.nwdaf, rows[sent:due]):
+                sys.exit(1)
+            out.write(rows[sent:due])
+            sent = due
+        if attack and not told and time.time() >= now + a.before:
+            print(f"{attack} starts", flush=True)
+            told = True
+        time.sleep(0.2)
+    print(f"sent {len(rows)} synthetic events for {len(parts)} UEs")
 
 
 def load_ue(a):

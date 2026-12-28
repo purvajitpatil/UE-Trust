@@ -1,11 +1,22 @@
 info:
-  version: 1.0.0
+  version: 2.0.0
   description: NWDAF with UE trust analytics
 
 configuration:
   sbi:
     bindingIPv4: 127.0.0.1
     port: 8090
+    # uri: http://127.0.0.1:8090     # where the AMF and SMF reach this NWDAF, if different
+  # Where the 5G core is. The addresses are the testbed's. This NWDAF runs
+  # beside the existing one at 127.0.0.71:8001; both can be subscribed.
+  # Set UETRUST_CORE=off to run without a core.
+  core:
+    nrf: http://127.0.0.10:8000
+    amf: http://127.0.0.18:8000/namf-evts/v1
+    smf: http://127.0.0.2:8000/nsmf_event-exposure/v1
+    plmn: {mcc: "208", mnc: "93"}
+    amfEvents: [REGISTRATION_STATE_REPORT, LOCATION_REPORT, CONNECTIVITY_STATE_REPORT]
+    smfEvents: [PDU_SES_EST, PDU_SES_REL]
   # If set, every request except /healthz and /metrics needs
   # "Authorization: Bearer <token>". Required to bind a non-loopback address.
   # The environment variable UETRUST_TOKEN overrides it.
@@ -13,7 +24,7 @@ configuration:
   mlService: http://127.0.0.1:8091
   mongodb:
     url: mongodb://127.0.0.1:27018   # deploy/docker-compose.yml; free5GC keeps 27017. UETRUST_MONGO_URL overrides it
-    name: uetrust                    # kept apart from the "free5gc" database
+    name: ue_trust                   # kept apart from the "free5gc" database
     retentionHours: 168
   timescale:
     url: ""                          # optional history; UETRUST_TIMESCALE_URL overrides it

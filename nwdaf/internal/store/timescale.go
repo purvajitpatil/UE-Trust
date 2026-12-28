@@ -15,7 +15,7 @@ type Timescale struct{ pool *pgxpool.Pool }
 
 const schema = `
 CREATE EXTENSION IF NOT EXISTS timescaledb;
-CREATE TABLE IF NOT EXISTS ue_trust (
+CREATE TABLE IF NOT EXISTS trust_history (
   time     timestamptz NOT NULL,
   supi     text        NOT NULL,
   source   text        NOT NULL,
@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS ue_trust (
   reasons  jsonb       NOT NULL,
   PRIMARY KEY (supi, time)
 );
-SELECT create_hypertable('ue_trust', 'time', if_not_exists => TRUE);`
+SELECT create_hypertable('trust_history', 'time', if_not_exists => TRUE);`
 
 func NewTimescale(ctx context.Context, url string) (*Timescale, error) {
 	pool, err := pgxpool.New(ctx, url)
@@ -44,10 +44,10 @@ func NewTimescale(ctx context.Context, url string) (*Timescale, error) {
 
 func (t *Timescale) Close() { t.pool.Close() }
 
-func (t *Timescale) Write(ctx context.Context, w trust.Window, a trust.Assessment) error {
+func (t *Timescale) Write(ctx context.Context, a trust.Assessment) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	counters, err := json.Marshal(w.Counters)
+	counters, err := json.Marshal(a.Counters)
 	if err != nil {
 		return err
 	}
@@ -55,7 +55,7 @@ func (t *Timescale) Write(ctx context.Context, w trust.Window, a trust.Assessmen
 	if err != nil {
 		return err
 	}
-	_, err = t.pool.Exec(ctx, `INSERT INTO ue_trust VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
+	_, err = t.pool.Exec(ctx, `INSERT INTO trust_history VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
 		time.Unix(a.TS, 0), a.SUPI, a.Source, a.Verdict, a.Level, a.Trust, a.Risk, a.Anomaly, counters, reasons)
 	return err
 }

@@ -1,35 +1,38 @@
 # UE trust classification
 
 Gives every 5G subscriber a trust score from 0 to 100, based on how its device
-behaves towards the core network. It recognises identity spoofing and
-authentication brute force, flags unfamiliar behaviour, and explains each score.
+behaves towards the core network, and rates it **Trusted**, **Uncertain** or
+**Malicious**. It recognises registration floods, brute-force authentication,
+impossible travel, ping-pong handovers and SIM spoofing, flags unfamiliar
+behaviour, and explains each score.
 
-> **All results so far come from synthetic data.** Nothing here has been run
-> against a live free5GC core yet. The scores below show that the pipeline
-> works, not how well it would do on a real network.
+> **The models are trained on synthetic data.** Nothing here has run against your
+> live core or your captures yet. The scores below show that the pipeline works,
+> not how well it would do on a real network.
 
 ## How it works
 
 ```
-free5GC log (AMF, SMF) ─┐
-                        ├─ collector ── NWDAF (Go, Gin) ── scoring (Python)
-UE tunnels ─ exporter ──┘  (Python)     │  │  │            Random Forest, XGBoost,
-             (C++)                      │  │  │            Isolation Forest, SHAP
-                    Streamlit dashboard ┘  │  └ Prometheus
-                                  MongoDB, TimescaleDB (optional)
+AMF, SMF ── event notifications ──────┐
+                                      NWDAF (Go, Gin) ── scoring (Python)
+telemetry CSV or free5GC log ─ collector ┘  │  │  │      Random Forest, XGBoost,
+                               (Python)     │  │  │      Isolation Forest, SHAP
+                    5G Trust Monitor ───────┘  │  └ Prometheus ── exporter (C++)
+                      (Streamlit)    MongoDB, TimescaleDB (optional)
 ```
 
-Every 10 seconds the collector counts 18 things per UE, such as failed
-authentications and displaced sessions. The scoring service looks at the last 5
-minutes. Trust falls within seconds and takes minutes to recover:
+Every 5 seconds each UE's recent events (up to 5 minutes) become features such as
+registration count, cell changes, implied speed and authentication success rate.
+Trust falls within seconds and takes minutes to recover:
 
 | Trust | Level | Recommended action |
 |---|---|---|
-| 70 to 100 | trusted | allow |
-| 40 to 70 | suspicious | re-authenticate and monitor |
-| below 40 | untrusted | restrict and alert |
+| 70 to 100 | Trusted | no re-authentication |
+| 40 to 70 | Uncertain | re-authenticate |
+| below 40 | Malicious | deny |
 
-The NWDAF recommends actions. It does not carry them out in the core.
+The thresholds are a choice made here: the slides and notes name the levels but
+not where they begin. The NWDAF recommends actions; it does not carry them out.
 
 ## Quick start (no 5G testbed needed)
 
@@ -37,121 +40,152 @@ Needs Python 3.12+, Go 1.26, CMake, a C++17 compiler, and Docker.
 
 ```sh
 make setup data train build infra
-make run          # leave running; dashboard at http://localhost:8501
-make demo         # in a second terminal: one normal UE, two attacked ones
+UETRUST_CORE=off make run   # leave running; dashboard at http://localhost:8501
+make demo                   # in a second terminal: five attacks, ten normal UEs
 ```
 
-`make test` runs all tests.
+`make test` runs all tests. Wait two minutes before repeating the demo, because
+each run also sends two minutes of history for the same UEs. One attack at a
+time: `.venv/bin/python scripts/simulate.py ping_pong`.
 
 ## Use it with your testbed
 
-**Check versions first.** free5GC's UPF refuses to start with the wrong gtp5g:
-
-| free5GC | gtp5g it accepts |
-|---|---|
-| v3.4.0 | 0.8.1 up to 0.9.0 |
-| **v3.4.1 to v3.4.3** | 0.8.6 up to 0.9.0, **so 0.8.7 works** |
-| v3.4.4 | from 0.9.3 |
-| v3.4.5 | from 0.9.5 |
-
-1. Start free5GC, a UERANSIM gNB and the UEs, saving each nr-ue's output to a file.
-2. Start the exporter, one `--ue-log` per nr-ue process:
-   ```sh
-   exporter/build/ue_exporter --ue-log imsi-208930000000003=/path/to/ue.log
-   ```
-3. Start the collector on free5GC's log file:
-   ```sh
-   .venv/bin/python -m uetrust.collector /path/to/free5gc.log --follow \
-     --exporter http://127.0.0.1:9464/metrics --nwdaf http://127.0.0.1:8090 \
-     --csv data/capture.csv
-   ```
-4. Run attacks against your own core. A second gNB
-   (`deploy/testbed/gnb2.yaml`) makes the spoofed UE appear elsewhere:
-   ```sh
-   .venv/bin/python scripts/sim_brute_force.py --mode testbed --nr-ue /path/to/nr-ue --ue-config ue.yaml
-   .venv/bin/python scripts/sim_spoofing.py    --mode testbed --nr-ue /path/to/nr-ue --ue-config ue.yaml --gnb 127.0.0.2
-   ```
-   Each attack's time is logged in `data/labels.csv`. The scripts only accept
-   private gNB addresses.
-
-**Retrain on real captures.** Add labels, then train:
+### Your existing captures
 
 ```sh
-.venv/bin/python - <<'PY'
-import pandas as pd
-from uetrust.collector import read_labels
-d = pd.read_csv("data/capture.csv"); d["label"] = "normal"
-for supi, a, b, label in read_labels("data/labels.csv"):
-    d.loc[(d.supi == supi) & (d.ts > a) & (d.ts - 10 < b), "label"] = label
-d.to_csv("data/labelled.csv", index=False)
-PY
-.venv/bin/python -m uetrust.train --data data/labelled.csv
+.venv/bin/python -m uetrust.report path/to/sim_spoofing_raw_telemetry.csv      # score and compare with its labels
+.venv/bin/python -m uetrust.train --data path/to/*_raw_telemetry.csv           # retrain on them
 ```
 
-Training splits by UE, so attack many different UEs: at least 3 per attack to
-run at all, and dozens for scores that mean something.
+This reads the 25-column file from the slides, whose columns were named from the
+visible rows (`RAW` in `uetrust/events.py`). Training splits by UE and needs at
+least 3 UEs per attack, and dozens for scores that mean something.
 
-**Existing NWDAF.** To add these routes to another Gin-based NWDAF, copy
-`nwdaf/internal` into it and call `api.Server.Register` on its router.
+### Live
+
+`make run` registers with the NRF and subscribes to the AMF and SMF, using the
+addresses in `nwdaf/nwdafcfg.yaml`. It runs beside your NWDAF at 127.0.0.71:8001.
+Then add the events that subscriptions leave out:
+
+```sh
+.venv/bin/python -m uetrust.collector path/to/raw_telemetry.csv --follow --nwdaf http://127.0.0.1:8090
+```
+
+If that file also contains registrations and location updates, leave the
+subscriptions off (`UETRUST_CORE=off make run`), or those are counted twice.
+
+| Seen through | Registration, location, sessions | Handovers | Failed authentications |
+|---|---|---|---|
+| AMF and SMF subscription | yes | only as a new location | **no** |
+| Telemetry CSV | yes | yes | yes |
+| free5GC log | yes, without location reports | no | yes |
+
+So subscriptions replace the free5GC log for everything except **brute force**,
+and the telemetry CSV covers that. Two things to know:
+
+- Subscriptions need the patched AMF and SMF of
+  [5g-testbed-conference](https://github.com/HenokDanielbfg/5g-testbed-conference).
+  Stock free5GC v3.4.3 accepts an AMF subscription but never notifies, and its
+  SMF refuses one.
+- That AMF reports "registered" when a data session is set up, so a flood that
+  never sets one up shows only as location reports and deregistrations.
+
+`scripts/sim_brute_force.py` and `scripts/sim_spoofing.py` can also drive a real
+`nr-ue` with `--mode testbed`. They log when each attack ran in `data/labels.csv`
+and only accept private gNB addresses.
+
+**Check** `deploy/topology.json`: gNB positions were read off the 3D picture in
+the slides, and distance and speed depend on them. **gtp5g 0.8.7** works with
+free5GC v3.4.0 to v3.4.3; v3.4.4 and later need 0.9.3 or newer.
+
+### Before training on the captures
+
+The rows visible in the slides have properties that would mislead a model:
+
+- Attack rows use fixed signal values (-60, -70, 28.0) while normal rows vary, so
+  a model given RSRP, RSRQ or SINR would learn the script instead of the attack.
+  They are not used here. Time of day and weekday are left out for the same
+  reason, although the notes list them.
+- `result` says `Success` even for `AUTH_FAIL`, so it is ignored.
+- Latitude, longitude and gNB name are the same in every row, even in cell
+  000000020 and for impossible travel, so distances come from the cell id.
 
 ## Results on synthetic data
 
-600 UEs for an hour, split by UE. The second column repeats everything on a
-separately generated fleet.
+About 500 UEs for 30 minutes, split by UE. The second column repeats everything
+on a separately generated fleet.
 
 | | First fleet | Second fleet |
 |---|---|---|
-| Macro F1 per window, XGBoost (in use) | 0.89 (0.86 to 0.91) | 0.88 (0.85 to 0.91) |
-| Macro F1 per window, Random Forest | 0.89 (0.87 to 0.92) | 0.87 (0.83 to 0.90) |
-| Macro F1 per window, Rules | 0.72 (0.65 to 0.77) | 0.66 (0.59 to 0.72) |
-| Spoofing, precision / recall | 0.87 / 0.78 | 0.76 / 0.87 |
-| Brute force, precision / recall | 0.83 / 0.88 | 0.77 / 0.93 |
-| Spoofing attacks flagged | 23 of 24, median 20 s | 24 of 24, median 20 s |
-| Brute force attacks flagged | 24 of 24, median 10 s | 24 of 24, median 10 s |
-| Never trained on: signalling storm | 29 of 30 (3 without Isolation Forest) | 30 of 30 (10 without Isolation Forest) |
-| Never trained on: data flood | 30 of 30 (1 without Isolation Forest) | 30 of 30 (2 without Isolation Forest) |
-| Normal windows wrongly below trusted | 0.9% | 2.0% |
+| Macro F1 per window, XGBoost (in use) | 0.95 (0.91 to 0.97) | 0.96 (0.94 to 0.97) |
+| Macro F1 per window, Random Forest | 0.93 (0.89 to 0.96) | 0.94 (0.92 to 0.96) |
+| Macro F1 per window, hand-written rules | 0.76 (0.69 to 0.81) | 0.73 (0.67 to 0.78) |
+| Registration flood, precision / recall | 0.95 / 0.97 | 0.98 / 0.97 |
+| Brute force | 0.97 / 0.99 | 0.99 / 0.98 |
+| Impossible travel | 0.86 / 0.96 | 0.93 / 0.92 |
+| Ping-pong | 0.95 / 0.87 | 0.92 / 0.87 |
+| SIM spoofing | 0.88 / 0.98 | 0.97 / 0.98 |
+| Attacks that reached Malicious | 55 of 55 | 55 of 55 |
+| IMSI catching, never trained on | 25 of 25 (1 without Isolation Forest) | 25 of 25 (1 without Isolation Forest) |
+| Normal windows wrongly below Trusted | 4.0% | 2.4% |
 
-A window is one UE for 10 seconds. "Rules" are two hand-written thresholds. The
-Isolation Forest was split into a signalling part and a traffic part after the
-first version missed every data flood in the first fleet, so the second column
-is the fairer check of that.
+Attacks were flagged in a median of 5 to 15 seconds. Most false alarms are normal
+UEs with poor coverage (21% and 12% of their windows). The Isolation Forest was
+split by kind of procedure after a first version missed 24 of 25 IMSI catching
+runs, so that row is not an independent test.
+
+**One check on data from elsewhere.** The testbed this project extends publishes
+several weeks of its own UEs' registrations and movements, all normal. Of 361,625
+windows from 4 UEs, 0.14% fell below Trusted and none reached Malicious. With the
+second fleet's model it was 0.05% and 0.01%. That data is sparse and has no
+attacks or authentications, so it says nothing about detection. To repeat it:
+`.venv/bin/python scripts/check_public_mobility.py path/to/5g-testbed-conference`.
+
+## Differences from the slides and notes
+
+- The slides list slicing, UPF and RAN telemetry, and closed-loop mitigation as
+  future work, so they are not here. The C++ exporter shows traffic in
+  Prometheus but does not affect the score.
+- Not built: event subscriptions for other functions that want trust results.
+  They can query the NWDAF.
+- In the 3D view, height is the trust score, not signal strength.
 
 ## Design notes
 
-- **A wrong key looks like a sequence error.** UERANSIM checks the sequence
-  number before the MAC, so brute force appears in free5GC's log as "Synch
-  Failure" followed by a refused resynchronisation, rarely as "Mac Failure".
-- **Hard cases are included.** Some normal UEs have a broken SIM or poor
-  coverage, which looks much like an attack. They cause most false alarms.
+- **Ping-pong seen only through subscriptions looks like cloning**, since the
+  handover itself is not reported: recall drops from 0.94 to 0.57. Trust still fell
+  to Malicious in all 3 such test attacks.
+- **A wrong key looks like a sequence error.** UERANSIM checks the sequence number
+  before the MAC, so in free5GC's log brute force shows as "Synch Failure".
 - **Trust belongs to the subscription.** When a SIM is cloned, its rightful owner
   loses trust too, because the network sees one identity.
 - **SUPIs are not Prometheus labels**, since they identify people.
-- **3GPP interface.** `/nnwdaf-analyticsinfo/v1/analytics` serves
-  `ABNORMAL_BEHAVIOUR` in the shape of TS 29.520. The standard has no exception
-  for spoofing or brute force, so they use `UNEXPECTED_UE_LOCATION` and
-  `TOO_FREQUENT_SERVICE_ACCESS`. The NWDAF does not register with the NRF.
+- The 3GPP exception list has no value for brute force or spoofing, so they are
+  reported as `TOO_FREQUENT_SERVICE_ACCESS` and `UNEXPECTED_UE_LOCATION`.
 
 ## API
 
 | Route | Purpose |
 |---|---|
-| `POST /telemetry/v1/windows` | send telemetry |
-| `GET /trust/v1/ues` | newest assessment of every UE |
-| `GET /trust/v1/ues/{supi}?limit=180` | history of one UE |
-| `GET /nnwdaf-analyticsinfo/v1/analytics` | 3GPP-style abnormal behaviour |
-| `GET /metrics`, `GET /healthz` | operations |
+| `POST /nnwdaf-amfEvents`, `/nnwdaf-smfEvents` | notifications from the core |
+| `POST /nwdaf/command` | `{"action":"subscribe","target":"amf"}`, also `unsubscribe` and `smf` |
+| `POST /telemetry/v1/events` | events from the collector |
+| `GET /trust/v1/ues`, `/trust/v1/ues/{supi}` | newest assessments, history of one UE |
+| `GET /nnwdaf-analyticsinfo/v1/analytics` | 3GPP-style `ABNORMAL_BEHAVIOUR` |
+| `GET /status`, `/metrics`, `/healthz` | operations |
+| scoring service: `GET /models`, `PUT /models/active` | list the models, choose the one that decides |
 
-Settings are in `nwdaf/nwdafcfg.yaml`. Everything listens on loopback; set
-`UETRUST_TOKEN` for the NWDAF, collector and dashboard before opening it up. For
-long-term SQL history, start TimescaleDB with
+Everything listens on loopback; set `UETRUST_TOKEN` for the NWDAF, collector and
+dashboard before opening it up. For long-term SQL history, start TimescaleDB with
 `docker compose -f deploy/docker-compose.yml --profile history up -d` and set
 `UETRUST_TIMESCALE_URL=postgres://postgres:uetrust-local@127.0.0.1:5433/uetrust`.
 MongoDB uses port 27018 so that it does not clash with free5GC's.
 
 ## Not verified yet
 
-- The collector's log patterns come from free5GC v3.4.3's source and are tested
-  on lines built from it, not on a real log.
-- The testbed attack modes have not been run with a real nr-ue.
+- Subscriptions were tested against a stand-in core that sends what the patched
+  source builds, not against the running testbed.
+- The CSV reader was tested on rows copied from the slides, and the log reader on
+  lines built from free5GC v3.4.3's source. The testbed attack modes have not been
+  run with a real nr-ue.
 - It was built with GCC 13.3, not the 11.5 on the testbed.

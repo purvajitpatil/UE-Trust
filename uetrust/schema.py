@@ -1,37 +1,34 @@
-"""The telemetry record shared by every component.
+"""Events, classes and time constants shared by every component.
 
-One record describes one subscriber (SUPI) during one time window. Every
-counter can be collected from a free5GC + UERANSIM testbed: see collector.py
-for the exact log line or interface counter behind each one.
+Telemetry is a stream of control-plane events, one record per event:
+ts (Unix seconds), supi, event, cell, source, and optionally cause and label.
+The same record comes from AMF and SMF notifications, from the testbed's
+telemetry CSV, from the free5GC log and from the generator.
 """
 
-WINDOW_S = 10
+WINDOW_S = 5          # tumbling window from the project notes
+PAIR_S = 60           # two events further apart than this are not compared
+SHORT_S = 30
+LONG_S = 300          # how far back a score looks
+HORIZON_S = LONG_S + PAIR_S     # events needed for one score
 
-# Counted from the AMF and SMF logs.
-CONTROL = [
-    "reg_requests",          # registration requests carrying this SUCI
-    "reg_accepts",           # registrations the AMF accepted
-    "reg_rejects",           # registrations the AMF rejected
-    "auth_requests",         # authentication challenges sent
-    "auth_sync_failures",    # UE answered "synch failure"
-    "auth_mac_failures",     # UE answered "MAC failure"
-    "auth_res_failures",     # UE answered with a wrong RES*
-    "auth_resync_rejects",   # home network refused the resynchronisation token
-    "auth_rejects",          # AMF sent Authentication Reject
-    "deregistrations",       # UE asked to leave
-    "implicit_deregs",       # a new context for this SUPI displaced a live one
-    "contexts_opened",       # NGAP UE contexts opened for this SUPI
-    "gnb_count",             # distinct gNBs this SUPI appeared on
-    "pdu_requests",          # PDU sessions created at the SMF
+EVENTS = [
+    "REG_REQ", "REG_ACCEPT", "REG_REJECT", "DEREG_REQ",
+    "AUTH_INIT", "AUTH_SUCC", "AUTH_FAIL",
+    "PDU_EST", "PDU_REL",
+    "CM_CONNECTED", "CM_IDLE",
+    "HO_INIT", "HO_COMP", "LOC_UPDATE",
 ]
-# Read from the UE tunnel interface.
-USER = ["ul_bytes", "dl_bytes", "ul_packets", "dl_packets"]
+CODE = {e: i for i, e in enumerate(EVENTS)}
 
-COUNTERS = CONTROL + USER
-KEYS = ["ts", "supi"]
-META = ["source", "label", "profile", "episode"]
+# What an NWDAF can learn by subscribing to the testbed's patched AMF and SMF.
+# There is no notification for a failed authentication, a registration request
+# or a handover.
+SUBSCRIPTION_EVENTS = {"REG_ACCEPT", "DEREG_REQ", "PDU_EST", "PDU_REL",
+                       "CM_CONNECTED", "CM_IDLE", "LOC_UPDATE"}
 
-NORMAL, SPOOFING, BRUTE_FORCE = "normal", "spoofing", "brute_force"
-CLASSES = [NORMAL, SPOOFING, BRUTE_FORCE]
+NORMAL = "normal"
+CLASSES = [NORMAL, "reg_flood", "brute_force", "impossible_travel", "ping_pong", "spoofing"]
 # Generated for testing only and never shown to a model during training.
-UNSEEN = ["signalling_storm", "data_flood"]
+UNSEEN = ["imsi_catching"]
+SOURCES = ("synthetic", "testbed")
