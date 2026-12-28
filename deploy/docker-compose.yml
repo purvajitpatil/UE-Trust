@@ -1,0 +1,32 @@
+# Databases and Prometheus. The project's own programs run on the host, next to
+# free5GC and UERANSIM. Everything listens on loopback only.
+name: ue-trust
+services:
+  mongo:
+    image: mongo:7.0.37
+    command: ["--bind_ip", "127.0.0.1", "--port", "${MONGO_PORT:-27018}"]
+    network_mode: host
+    volumes: [mongo:/data/db]
+  prometheus:
+    image: prom/prometheus:v2.41.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.listen-address=127.0.0.1:9090
+    network_mode: host
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus:/prometheus
+  timescale:                       # optional: docker compose --profile history up -d
+    profiles: [history]
+    image: timescale/timescaledb:2.32.2-pg16
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "port=5433"]
+    environment:
+      POSTGRES_DB: uetrust
+      POSTGRES_PASSWORD: ${TIMESCALE_PASSWORD:-uetrust-local}
+    network_mode: host
+    volumes: [timescale:/var/lib/postgresql/data]
+volumes:
+  mongo:
+  prometheus:
+  timescale:

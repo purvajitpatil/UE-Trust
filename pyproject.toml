@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uetrust"
+version = "0.1.0"
+description = "Trust behavioural classification from 5G UE telemetry"
+requires-python = ">=3.12"
+dependencies = [
+  "numpy==2.5.5",
+  "pandas==3.1.2",
+  "scikit-learn==1.10.0",
+  "xgboost==3.5.0",
+  "shap==0.54.1",
+  "fastapi==0.169.1",
+  "uvicorn==0.58.0",
+  "prometheus-client==0.27.0",
+  "httpx==0.29.0",
+  "PyYAML==6.0.5",
+  "joblib",
+]
+
+[project.optional-dependencies]
+dashboard = ["streamlit==1.69.0", "plotly==7.3.0"]
+dev = ["pytest==9.2.0"]
+
+[tool.setuptools]
+packages = ["uetrust"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

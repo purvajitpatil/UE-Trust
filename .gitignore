@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+build/
+data/*
+!data/.gitkeep
+artifacts/*
+!artifacts/.gitkeep
+nwdaf/nwdaf
+.env

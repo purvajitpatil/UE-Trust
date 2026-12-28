@@ -1,0 +1,19 @@
+info:
+  version: 1.0.0
+  description: NWDAF with UE trust analytics
+
+configuration:
+  sbi:
+    bindingIPv4: 127.0.0.1
+    port: 8090
+  # If set, every request except /healthz and /metrics needs
+  # "Authorization: Bearer <token>". Required to bind a non-loopback address.
+  # The environment variable UETRUST_TOKEN overrides it.
+  token: ""
+  mlService: http://127.0.0.1:8091
+  mongodb:
+    url: mongodb://127.0.0.1:27018   # deploy/docker-compose.yml; free5GC keeps 27017. UETRUST_MONGO_URL overrides it
+    name: uetrust                    # kept apart from the "free5gc" database
+    retentionHours: 168
+  timescale:
+    url: ""                          # optional history; UETRUST_TIMESCALE_URL overrides it

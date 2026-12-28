@@ -1,0 +1,12 @@
+groups:
+  - name: ue-trust
+    rules:
+      - alert: UntrustedUE
+        expr: uetrust_ues{level="untrusted"} > 0
+        annotations:
+          summary: "{{ $value }} UE(s) are untrusted. See the dashboard."
+      - alert: TrustPipelineDown
+        expr: up{job=~"nwdaf|scoring"} == 0
+        for: 1m
+        annotations:
+          summary: "{{ $labels.job }} is not answering, so trust scores are stale."
