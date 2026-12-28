@@ -1,4 +1,4 @@
-"""Telemetry CSV rows are copied from the project's slides. Log lines are built
+"""Telemetry CSV rows are in the testbed's own format. Log lines are built
 from the format strings in free5GC v3.4.3 source."""
 
 import re

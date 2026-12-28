@@ -15,8 +15,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"github.com/shivsom/ue-trust/nwdaf/internal/core"
-	"github.com/shivsom/ue-trust/nwdaf/internal/trust"
+	"github.com/purvajitpatil/ue-trust/nwdaf/internal/core"
+	"github.com/purvajitpatil/ue-trust/nwdaf/internal/trust"
 )
 
 const (

@@ -16,7 +16,7 @@ from .schema import CLASSES, CODE, NORMAL, UNSEEN
 
 FIELDS = ["ts", "supi", "event", "cell", "cause", "label", "source"]
 
-# Columns of the testbed file, named from the values visible in the slides.
+# Columns of the testbed file.
 RAW = ["time", "supi", "nf", "event", "cell", "tac", "rsrp", "rsrq", "sinr", "source_cell",
        "target_cell", "old_tac", "new_tac", "result", "rm_state", "cm_state", "lat", "lon",
        "gnb", "plmn", "cause", "count", "extra_1", "extra_2", "label"]

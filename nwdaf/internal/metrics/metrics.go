@@ -10,7 +10,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/shivsom/ue-trust/nwdaf/internal/trust"
+	"github.com/purvajitpatil/ue-trust/nwdaf/internal/trust"
 )
 
 type Metrics struct {

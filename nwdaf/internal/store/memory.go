@@ -5,7 +5,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/shivsom/ue-trust/nwdaf/internal/trust"
+	"github.com/purvajitpatil/ue-trust/nwdaf/internal/trust"
 )
 
 // Memory is a Store for tests.

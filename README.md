@@ -1,4 +1,4 @@
-# UE trust classification
+# Trust behavioural classification from UE telemetry
 
 Gives every 5G subscriber a trust score from 0 to 100, based on how its device
 behaves towards the core network, and rates it **Trusted**, **Uncertain** or
@@ -6,9 +6,15 @@ behaves towards the core network, and rates it **Trusted**, **Uncertain** or
 impossible travel, ping-pong handovers and SIM spoofing, flags unfamiliar
 behaviour, and explains each score.
 
-> **The models are trained on synthetic data.** Nothing here has run against your
-> live core or your captures yet. The scores below show that the pipeline works,
-> not how well it would do on a real network.
+> **The models are trained on synthetic data.** Nothing here has run against a live
+> 5G core or its captures yet. The scores below show that the pipeline works, not
+> how well it would do on a real network.
+
+![Overview page of the dashboard, showing synthetic UEs](docs/overview.png)
+
+**Contents:** [How it works](#how-it-works) · [Attacks](#attacks) · [Quick start](#quick-start-no-5g-testbed-needed) ·
+[Use with a testbed](#use-it-with-a-testbed) · [Results](#results-on-synthetic-data) ·
+[Dashboard](#dashboard) · [API](#api) · [Project layout](#project-layout) · [Limits](#not-verified-yet)
 
 ## How it works
 
@@ -31,14 +37,36 @@ Trust falls within seconds and takes minutes to recover:
 | 40 to 70 | Uncertain | re-authenticate |
 | below 40 | Malicious | deny |
 
-The thresholds are a choice made here: the slides and notes name the levels but
-not where they begin. The NWDAF recommends actions; it does not carry them out.
+The NWDAF recommends actions; it does not carry them out.
+
+## Attacks
+
+| Attack | What it looks like in the signalling |
+|---|---|
+| Registration flood | one UE registers and deregisters over and over |
+| Brute-force authentication | authentication keeps failing for one subscriber |
+| Impossible travel | a UE turns up in distant cells faster than anyone could move |
+| Ping-pong | constant handovers back and forth between two cells |
+| SIM spoofing / cloning | one identity is active in two places at once |
+| Anything else unusual | flagged by the Isolation Forest, tested with IMSI catching |
+
+## Built with
+
+| Part | Technology |
+|---|---|
+| 5G testbed | free5GC v3.4.x, gtp5g 0.8.7, UERANSIM v3.2.6, Ubuntu 24.04 |
+| NWDAF | Go 1.26, Gin |
+| Machine learning | Python 3.12, scikit-learn, XGBoost, SHAP, FastAPI |
+| Traffic exporter | C++17, prometheus-cpp 1.3.0, CMake |
+| Storage and monitoring | MongoDB 7.0.37, TimescaleDB, Prometheus 2.41.0 |
+| Dashboard | Streamlit, Plotly |
 
 ## Quick start (no 5G testbed needed)
 
 Needs Python 3.12+, Go 1.26, CMake, a C++17 compiler, and Docker.
 
 ```sh
+git clone https://github.com/purvajitpatil/ue-trust.git && cd ue-trust
 make setup data train build infra
 UETRUST_CORE=off make run   # leave running; dashboard at http://localhost:8501
 make demo                   # in a second terminal: five attacks, ten normal UEs
@@ -48,23 +76,24 @@ make demo                   # in a second terminal: five attacks, ten normal UEs
 each run also sends two minutes of history for the same UEs. One attack at a
 time: `.venv/bin/python scripts/simulate.py ping_pong`.
 
-## Use it with your testbed
+## Use it with a testbed
 
-### Your existing captures
+### Existing captures
 
 ```sh
 .venv/bin/python -m uetrust.report path/to/sim_spoofing_raw_telemetry.csv      # score and compare with its labels
 .venv/bin/python -m uetrust.train --data path/to/*_raw_telemetry.csv           # retrain on them
 ```
 
-This reads the 25-column file from the slides, whose columns were named from the
-visible rows (`RAW` in `uetrust/events.py`). Training splits by UE and needs at
+This reads the testbed's 25-column telemetry file, whose columns are listed as `RAW`
+in `uetrust/events.py`. Training splits by UE and needs at
 least 3 UEs per attack, and dozens for scores that mean something.
 
 ### Live
 
 `make run` registers with the NRF and subscribes to the AMF and SMF, using the
-addresses in `nwdaf/nwdafcfg.yaml`. It runs beside your NWDAF at 127.0.0.71:8001.
+addresses in `nwdaf/nwdafcfg.yaml`. It can run beside the testbed's own NWDAF at
+127.0.0.71:8001.
 Then add the events that subscriptions leave out:
 
 ```sh
@@ -94,18 +123,18 @@ and the telemetry CSV covers that. Two things to know:
 `nr-ue` with `--mode testbed`. They log when each attack ran in `data/labels.csv`
 and only accept private gNB addresses.
 
-**Check** `deploy/topology.json`: gNB positions were read off the 3D picture in
-the slides, and distance and speed depend on them. **gtp5g 0.8.7** works with
+**Check** `deploy/topology.json`: the gNB positions in it are approximate, and
+distance and speed depend on them. **gtp5g 0.8.7** works with
 free5GC v3.4.0 to v3.4.3; v3.4.4 and later need 0.9.3 or newer.
 
 ### Before training on the captures
 
-The rows visible in the slides have properties that would mislead a model:
+The testbed's raw rows have properties that would mislead a model:
 
 - Attack rows use fixed signal values (-60, -70, 28.0) while normal rows vary, so
   a model given RSRP, RSRQ or SINR would learn the script instead of the attack.
   They are not used here. Time of day and weekday are left out for the same
-  reason, although the notes list them.
+  reason.
 - `result` says `Success` even for `AUTH_FAIL`, so it is ignored.
 - Latitude, longitude and gNB name are the same in every row, even in cell
   000000020 and for impossible travel, so distances come from the cell id.
@@ -141,14 +170,22 @@ second fleet's model it was 0.05% and 0.01%. That data is sparse and has no
 attacks or authentications, so it says nothing about detection. To repeat it:
 `.venv/bin/python scripts/check_public_mobility.py path/to/5g-testbed-conference`.
 
-## Differences from the slides and notes
+## Dashboard
 
-- The slides list slicing, UPF and RAN telemetry, and closed-loop mitigation as
-  future work, so they are not here. The C++ exporter shows traffic in
-  Prometheus but does not affect the score.
-- Not built: event subscriptions for other functions that want trust results.
-  They can query the NWDAF.
-- In the 3D view, height is the trust score, not signal strength.
+Three pages. All UEs shown are synthetic.
+
+| Attack Scenarios | UE Inspector |
+|---|---|
+| ![Attacks in progress and model quality](docs/scenarios.png) | ![Trust history and SHAP evidence of one UE](docs/inspector.png) |
+
+In the 3D view on the Overview page, height is the trust score.
+
+## Scope
+
+Scoring uses control-plane events only. Slicing, UPF and RAN telemetry, and
+closed-loop mitigation are future work. The C++ exporter shows UE traffic in
+Prometheus but does not affect the score. Other network functions can query the
+NWDAF for trust results but not subscribe to them.
 
 ## Design notes
 
@@ -181,11 +218,29 @@ dashboard before opening it up. For long-term SQL history, start TimescaleDB wit
 `UETRUST_TIMESCALE_URL=postgres://postgres:uetrust-local@127.0.0.1:5433/uetrust`.
 MongoDB uses port 27018 so that it does not clash with free5GC's.
 
+## Project layout
+
+| Path | Contents |
+|---|---|
+| `nwdaf/` | the NWDAF: core subscriptions, scoring pipeline, storage, API |
+| `uetrust/` | events, features, synthetic generator, training, scoring service, collector |
+| `dashboard/` | 5G Trust Monitor |
+| `exporter/` | C++ exporter of UE traffic |
+| `scripts/` | attack simulators and the check on public data |
+| `deploy/` | Docker Compose, Prometheus rules, cell positions, gNB configuration |
+| `tests/` | Python tests; the Go tests are in `nwdaf/internal/api` |
+
 ## Not verified yet
 
 - Subscriptions were tested against a stand-in core that sends what the patched
   source builds, not against the running testbed.
-- The CSV reader was tested on rows copied from the slides, and the log reader on
+- The CSV reader was tested on a few rows in the testbed's format, and the log reader on
   lines built from free5GC v3.4.3's source. The testbed attack modes have not been
   run with a real nr-ue.
 - It was built with GCC 13.3, not the 11.5 on the testbed.
+
+## Acknowledgements
+
+The testbed builds on [5g-testbed-conference](https://github.com/HenokDanielbfg/5g-testbed-conference)
+([paper](https://arxiv.org/abs/2601.01838)), [free5GC](https://github.com/free5gc/free5gc)
+and [UERANSIM](https://github.com/aligungr/UERANSIM).

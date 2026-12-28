@@ -1,6 +1,6 @@
 """Synthetic control-plane events for UEs of a small free5GC + UERANSIM testbed.
 
-Everything here is invented. Normal UEs follow what the project's slides show
+Everything here is invented. Normal UEs follow what the testbed's telemetry shows
 (a location report every few seconds from one cell) mixed with movement, idle
 periods, broken SIMs and poor coverage, so that normal is not trivially calm.
 Attack rates are drawn from wide ranges that reach down into normal behaviour.

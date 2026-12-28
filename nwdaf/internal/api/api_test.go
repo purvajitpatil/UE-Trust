@@ -15,10 +15,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/shivsom/ue-trust/nwdaf/internal/core"
-	"github.com/shivsom/ue-trust/nwdaf/internal/metrics"
-	"github.com/shivsom/ue-trust/nwdaf/internal/store"
-	"github.com/shivsom/ue-trust/nwdaf/internal/trust"
+	"github.com/purvajitpatil/ue-trust/nwdaf/internal/core"
+	"github.com/purvajitpatil/ue-trust/nwdaf/internal/metrics"
+	"github.com/purvajitpatil/ue-trust/nwdaf/internal/store"
+	"github.com/purvajitpatil/ue-trust/nwdaf/internal/trust"
 )
 
 const (
