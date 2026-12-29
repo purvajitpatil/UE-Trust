@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip, cache-dependency-path: pyproject.toml }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: nwdaf/go.mod, cache-dependency-path: nwdaf/go.sum }
+      - run: pip install -e '.[dev]'
+      - name: Build the C++ exporter
+        run: cmake -S exporter -B exporter/build && cmake --build exporter/build -j
+      - name: Python tests
+        run: python -m pytest -q --cov=uetrust --cov-fail-under=80
+      - name: NWDAF
+        working-directory: nwdaf
+        run: go build ./... && go vet ./... && go test -race ./...
+      - name: Evaluation script on a small fleet
+        run: python scripts/evaluate.py --seeds 5 --ues 200 --minutes 12 --trees 20 --out /tmp/evaluation.md

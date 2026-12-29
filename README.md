@@ -1,5 +1,7 @@
 # Trust behavioural classification from UE telemetry
 
+[![CI](https://github.com/purvajitpatil/UE-Trust/actions/workflows/ci.yml/badge.svg)](https://github.com/purvajitpatil/UE-Trust/actions/workflows/ci.yml)
+
 Gives every 5G subscriber a trust score from 0 to 100, based on how its device
 behaves towards the core network, and rates it **Trusted**, **Uncertain** or
 **Malicious**. It recognises registration floods, brute-force authentication,
@@ -18,13 +20,15 @@ behaviour, and explains each score.
 
 ## How it works
 
-```
-AMF, SMF ── event notifications ──────┐
-                                      NWDAF (Go, Gin) ── scoring (Python)
-telemetry CSV or free5GC log ─ collector ┘  │  │  │      Random Forest, XGBoost,
-                               (Python)     │  │  │      Isolation Forest, SHAP
-                    5G Trust Monitor ───────┘  │  └ Prometheus ── exporter (C++)
-                      (Streamlit)    MongoDB, TimescaleDB (optional)
+```mermaid
+flowchart LR
+    core["AMF and SMF<br/>(free5GC)"] -- event notifications --> nwdaf
+    files["Telemetry CSV or<br/>free5GC log"] --> collector["Collector<br/>(Python)"] --> nwdaf
+    nwdaf["NWDAF<br/>(Go, Gin)"] <-- "events, trust score" --> ml["Scoring service<br/>(Python: XGBoost, Random Forest,<br/>Isolation Forest, SHAP)"]
+    nwdaf --> dash["5G Trust Monitor<br/>(Streamlit)"]
+    nwdaf -.-> db[("MongoDB,<br/>TimescaleDB<br/>(optional)")]
+    nwdaf --> prom["Prometheus"]
+    exporter["Traffic exporter<br/>(C++)"] --> prom
 ```
 
 Every 5 seconds each UE's recent events (up to 5 minutes) become features such as
@@ -72,7 +76,7 @@ UETRUST_CORE=off make run   # leave running; dashboard at http://localhost:8501
 make demo                   # in a second terminal: five attacks, ten normal UEs
 ```
 
-`make test` runs all tests. Wait two minutes before repeating the demo, because
+`make test` runs all tests; CI does the same and fails when less than 80% of the Python code is covered. Wait two minutes before repeating the demo, because
 each run also sends two minutes of history for the same UEs. One attack at a
 time: `.venv/bin/python scripts/simulate.py ping_pong`.
 
@@ -141,32 +145,47 @@ The testbed's raw rows have properties that would mislead a model:
 
 ## Results on synthetic data
 
-About 500 UEs for 30 minutes, split by UE. The second column repeats everything
-on a separately generated fleet.
+About 500 UEs for 30 minutes, split by UE, on two separately generated fleets. `make evaluation` repeats all of it and
+writes [docs/evaluation.md](docs/evaluation.md), with confusion matrices and every class for both fleets.
 
-| | First fleet | Second fleet |
+| Macro F1 per window (95% interval) | First fleet | Second fleet |
 |---|---|---|
-| Macro F1 per window, XGBoost (in use) | 0.95 (0.91 to 0.97) | 0.96 (0.94 to 0.97) |
-| Macro F1 per window, Random Forest | 0.93 (0.89 to 0.96) | 0.94 (0.92 to 0.96) |
-| Macro F1 per window, hand-written rules | 0.76 (0.69 to 0.81) | 0.73 (0.67 to 0.78) |
-| Registration flood, precision / recall | 0.95 / 0.97 | 0.98 / 0.97 |
-| Brute force | 0.97 / 0.99 | 0.99 / 0.98 |
-| Impossible travel | 0.86 / 0.96 | 0.93 / 0.92 |
-| Ping-pong | 0.95 / 0.87 | 0.92 / 0.87 |
-| SIM spoofing | 0.88 / 0.98 | 0.97 / 0.98 |
-| Attacks that reached Malicious | 55 of 55 | 55 of 55 |
-| IMSI catching, never trained on | 25 of 25 (1 without Isolation Forest) | 25 of 25 (1 without Isolation Forest) |
-| Normal windows wrongly below Trusted | 4.0% | 2.4% |
+| XGBoost (in use) | 0.95 (0.91 to 0.97) | 0.96 (0.94 to 0.97) |
+| Random Forest | 0.93 (0.89 to 0.96) | 0.95 (0.92 to 0.96) |
+| Logistic regression | 0.87 (0.81 to 0.90) | 0.91 (0.88 to 0.94) |
+| Hand-written rules | 0.76 (0.69 to 0.81) | 0.78 (0.71 to 0.83) |
 
-Attacks were flagged in a median of 5 to 15 seconds. Most false alarms are normal
-UEs with poor coverage (21% and 12% of their windows). The Isolation Forest was
-split by kind of procedure after a first version missed 24 of 25 IMSI catching
-runs, so that row is not an independent test.
+The trees beat logistic regression mostly on impossible travel (F1 0.90 against 0.75) and ping-pong. XGBoost and Random
+Forest are too close to call: their intervals overlap.
+
+What XGBoost said about the test windows of the first fleet (rows are the truth):
+
+| | normal | flood | brute force | travel | ping-pong | spoofing |
+|---|---|---|---|---|---|---|
+| **Normal** | 26909 | 20 | 15 | 64 | 21 | 27 |
+| **Registration flood** | 10 | 390 | 0 | 0 | 0 | 0 |
+| **Brute force** | 3 | 0 | 466 | 0 | 0 | 0 |
+| **Impossible travel** | 17 | 0 | 0 | 413 | 0 | 0 |
+| **Ping-pong** | 30 | 0 | 0 | 6 | 374 | 21 |
+| **SIM spoofing** | 6 | 1 | 0 | 0 | 0 | 360 |
+
+| Attacks and false alarms | First fleet | Second fleet |
+|---|---|---|
+| Attacks that reached Malicious | 55 of 55 | 55 of 55 |
+| IMSI catching, never trained on | 25 of 25 (1 without Isolation Forest) | 25 of 25 (3 without Isolation Forest) |
+| Normal windows wrongly below Trusted | 4.0% | 2.7% |
+| Needless re-authentications, per normal UE and hour | 1.2 | 1.1 |
+| Normal UEs that would be denied at least once in 30 minutes | 6 of 86 | 3 of 86 |
+
+Attacks were flagged in a median of 5 to 20 seconds. **The false alarms are too many for a real network:** at one per UE
+and hour, a million UEs would cause about 300 needless re-authentications a second. Asking for re-authentication below 60
+instead of 70 would still have caught all 110 trained-on attacks and saved about a quarter of them, but that has to be decided on
+real data. Most false alarms are normal UEs with poor coverage (21% and 16% of their windows). The Isolation Forest was
+split by kind of procedure after a first version missed 24 of 25 IMSI catching runs, so that row is not an independent test.
 
 **One check on data from elsewhere.** The testbed this project extends publishes
 several weeks of its own UEs' registrations and movements, all normal. Of 361,625
-windows from 4 UEs, 0.14% fell below Trusted and none reached Malicious. With the
-second fleet's model it was 0.05% and 0.01%. That data is sparse and has no
+windows from 4 UEs, 0.14% fell below Trusted and none reached Malicious. That data is sparse and has no
 attacks or authentications, so it says nothing about detection. To repeat it:
 `.venv/bin/python scripts/check_public_mobility.py path/to/5g-testbed-conference`.
 
@@ -226,7 +245,7 @@ MongoDB uses port 27018 so that it does not clash with free5GC's.
 | `uetrust/` | events, features, synthetic generator, training, scoring service, collector |
 | `dashboard/` | 5G Trust Monitor |
 | `exporter/` | C++ exporter of UE traffic |
-| `scripts/` | attack simulators and the check on public data |
+| `scripts/` | attack simulators, the evaluation and the check on public data |
 | `deploy/` | Docker Compose, Prometheus rules, cell positions, gNB configuration |
 | `tests/` | Python tests; the Go tests are in `nwdaf/internal/api` |
 

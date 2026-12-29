@@ -126,3 +126,24 @@ def test_model_selection(trained):
     bundle.select(before)
     with pytest.raises(KeyError):
         bundle.select("missing")
+
+
+def test_every_model_is_compared_on_the_same_windows(trained):
+    _, metrics = trained
+    assert set(metrics["test"]) == {"xgboost", "random_forest", "logistic_regression", "threshold_rules"}
+    totals = {k: np.sum(r["confusion"], axis=1).tolist() for k, r in metrics["test"].items()}
+    assert len({tuple(t) for t in totals.values()}) == 1
+    assert sum(totals["xgboost"]) == metrics["windows"]["test"]
+
+
+def test_operating_points_count_false_alarms():
+    n = 20
+    df = pd.DataFrame({"ue": ["good"] * n + ["bad"] * n, "label": ["normal"] * n + ["reg_flood"] * n, "after_attack": False})
+    good = np.full(n, 90.0)
+    good[[10, 11, 15]] = [65, 65, 30]              # two falls below 70, one of them below 40
+    bad = np.full(n, 90.0)
+    bad[3:] = 20
+    [o] = train.operating_points(df, np.concatenate([good, bad]), thresholds=(70,))
+    assert (o["flagged"], o["attacks"], o["median_seconds_to_flag"]) == (1, 1, 20.0)
+    assert o["false_alarms_per_ue_hour"] == pytest.approx(2 / (14 * 5 / 3600))
+    assert (o["normal_ues_ever_flagged"], o["normal_ues_ever_denied"], o["normal_ues"]) == (1, 1, 1)

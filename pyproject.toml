@@ -23,7 +23,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dashboard = ["streamlit==1.69.0", "plotly==7.3.0"]
-dev = ["pytest==9.2.0"]
+dev = ["pytest==9.2.0", "pytest-cov"]
 
 [tool.setuptools]
 packages = ["uetrust"]

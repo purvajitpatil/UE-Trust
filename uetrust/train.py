@@ -12,8 +12,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest, RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, confusion_matrix, f1_score, \
     precision_recall_fscore_support
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
 
 from . import events, features, trust
@@ -56,6 +60,41 @@ def rule_baseline(X):
             ("reg_flood", X["accept_count_30s"] >= 4),
             ("brute_force", X["auth_fail_count_30s"] >= 4)):
         out[hit.to_numpy()] = CLASSES.index(name)
+    return out
+
+
+def linear_baseline(X, y):
+    """Logistic regression on the same features and weights: is a tree model needed at all?"""
+    model = make_pipeline(SimpleImputer(strategy="median", add_indicator=True), StandardScaler(),
+                          LogisticRegression(max_iter=2000))
+    return model.fit(X, y, logisticregression__sample_weight=weights(y))
+
+
+def operating_points(df, scores, thresholds=(50, 60, 70, 80, 85)):
+    """What each re-authentication limit costs normal UEs and gains against attacks.
+
+    A false alarm is one fall below the limit by a normal UE: it costs one needless
+    re-authentication. A normal UE below `trust.MALICIOUS` would be denied service.
+    """
+    benign = (df.label == NORMAL).to_numpy() & ~df["after_attack"].to_numpy(bool)
+    warm = benign & (df.groupby("ue").cumcount().to_numpy() >= 6)
+    hours = warm.sum() * WINDOW_S / 3600
+    previous = pd.Series(scores).groupby(df["ue"].to_numpy()).shift().to_numpy()
+    out = []
+    for limit in thresholds:
+        delays, total = [], 0
+        for _, g in df[df.label != NORMAL].groupby(["ue", "label"]):
+            total += 1
+            hit = np.flatnonzero(scores[g.index.to_numpy()] < limit)
+            if len(hit):
+                delays.append((hit[0] + 1) * WINDOW_S)
+        falls = warm & (scores < limit) & (previous >= limit)
+        out.append({"limit": limit, "attacks": total, "flagged": len(delays),
+                    "median_seconds_to_flag": float(np.median(delays)) if delays else None,
+                    "false_alarms_per_ue_hour": float(falls.sum() / hours),
+                    "normal_ues_ever_flagged": int(df.ue[falls].nunique()),
+                    "normal_ues_ever_denied": int(df.ue[warm & (scores < trust.MALICIOUS)].nunique()),
+                    "normal_ues": int(df.ue[warm].nunique())})
     return out
 
 
@@ -189,6 +228,8 @@ def train(raw: pd.DataFrame, seed=7, trees=200):
         results[k] = report(yt, pr.argmax(1), dt.ue)
         results[k]["pr_auc"] = {c: float(average_precision_score(yt == i, pr[:, i]))
                                 for i, c in enumerate(CLASSES)}
+    linear = linear_baseline(X[tr], y[tr])
+    results["logistic_regression"] = report(yt, linear.predict(Xt), dt.ue)
     results["threshold_rules"] = report(yt, rule_baseline(Xt), dt.ue)
 
     proba, anomaly = b.proba(Xt), b.anomaly(Xt)
@@ -206,6 +247,7 @@ def train(raw: pd.DataFrame, seed=7, trees=200):
         "test": results,
         "false_alarms_in_cooldown": float(cooldown[false].mean()) if false.any() else 0.0,
         "trust_test": episodes(dt, replay_trust(dt, b.risk(proba, anomaly))),
+        "operating_points": operating_points(dt, replay_trust(dt, b.risk(proba, anomaly))),
     }
     if "view" in dt and dt["view"].nunique() > 1:
         # The same test UEs, split by where their telemetry came from.

@@ -1,5 +1,5 @@
 PY := .venv/bin/python
-.PHONY: setup data train build test infra run stop demo
+.PHONY: setup data train evaluation build test infra run stop demo
 
 setup:            ## Python environment
 	python3 -m venv .venv
@@ -10,6 +10,9 @@ data:             ## synthetic events
 
 train:            ## models and artifacts/metrics.json
 	$(PY) -m uetrust.train
+
+evaluation:       ## docs/evaluation.md: two fleets, four models, confusion matrices
+	$(PY) scripts/evaluate.py
 
 build:            ## NWDAF (Go) and traffic exporter (C++)
 	cd nwdaf && go build -o nwdaf .
